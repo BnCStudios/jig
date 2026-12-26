@@ -44,12 +44,16 @@ Please keep the details private until a fix is out.
 - **`jig lane` files.** A receipt that holds the value of a variable or an argument
   of a command, a staged link, a key below the lane, or `jig lane remove` deleting
   something that is not part of the lane.
+- **`jig exec` and `jig mcp`.** A script that writes to the repo without
+  `--allow-mutate`, or that reads or writes files outside of it, through a link, or
+  in `.git`. A change on disk that the receipt leaves out.
 
 ## Out of scope
 
 - The limits that the README and the source files of the scanners document. The
   scanners read syntax only. They support a review and do not replace it.
 - Vulnerabilities in the kernel, `bwrap` or Zig itself. Report those upstream.
-- Plain `zig build`, `ztest`, `affected-tests`, `zloop`, `jig wrap` and `jig lane` on code you
-  do not trust. They run it with your permissions. Only `zbox build` confines it.
+- Plain `zig build`, `ztest`, `affected-tests`, `zloop`, `jig wrap`, `jig lane`, and
+  the checks `zig` and `affected_tests` of `jig exec`, on code you do not trust. They
+  run it with your permissions. Only `zbox build` confines it.
 - Attackers who already control your account, your `PATH` or your environment.
