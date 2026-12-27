@@ -14,11 +14,26 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    // Without `codemode`, jig needs no package of its own.
+    const tools = b.dependency("jig", .{ .codemode = false });
+    if (tools.module("jig").import_table.contains("turret")) @panic("jig uses turret without codemode");
+
     // `zig build test-affected` finds `src/root.zig` by itself.
-    _ = jig.addTestAffected(b, b.dependency("jig", .{}), .{ .optimize = optimize });
+    _ = jig.addTestAffected(b, tools, .{ .optimize = optimize });
+
+    // The rules are a library too.
+    const rules = b.createModule(.{
+        .root_source_file = b.path("src/rules.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "jig", .module = tools.module("jig") }},
+    });
 
     // `zig build check` type-checks without emitting a binary.
     _ = jig.fast_check.addCheckStep(b, .{
-        .roots = &.{.{ .name = "consumer-check", .root_module = mod }},
+        .roots = &.{
+            .{ .name = "consumer-check", .root_module = mod },
+            .{ .name = "consumer-rules", .root_module = rules },
+        },
     });
 }

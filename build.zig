@@ -74,9 +74,6 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    // The script engine behind `jig exec` and `jig mcp`.
-    const turret = b.dependency("turret", .{ .target = target, .optimize = optimize }).module("turret");
-    mod.addImport("turret", turret);
 
     const ztest = b.addExecutable(.{
         .name = "ztest",
@@ -181,6 +178,35 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(non_zig);
     const run_non_zig = addNonZigStep(b, non_zig, .{});
 
+    // Runs on the build host, and hashes every source file, so it is always
+    // optimized.
+    const cli = b.addExecutable(.{
+        .name = affected_tests_cli_name,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/affected_tests_cli.zig"),
+            .target = b.graph.host,
+            .optimize = .safe,
+        }),
+    });
+    b.installArtifact(cli);
+
+    const zloop = b.addExecutable(.{
+        .name = "zloop",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/zloop/cli.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    if (has_posix) b.installArtifact(zloop);
+
+    // The script engine behind `jig exec` and `jig mcp`. Only they need it, so a
+    // project that uses other parts of jig can do without the download.
+    if (!(b.option(bool, "codemode", "Build `jig` and the module `codemode`, which need the package turret (default true)") orelse true)) return;
+    const turret_package = b.lazyDependency("turret", .{ .target = target, .optimize = optimize }) orelse return;
+    const turret = turret_package.module("turret");
+    mod.addImport("turret", turret);
+
     // Runs around every compiler command, so it is always optimized.
     const jig = b.addExecutable(.{
         .name = "jig",
@@ -211,18 +237,6 @@ pub fn build(b: *std.Build) void {
 
     const jig_cli_tests = b.addTest(.{ .root_module = jig.root_module });
     const run_jig_cli_tests = b.addRunArtifact(jig_cli_tests);
-
-    // Runs on the build host, and hashes every source file, so it is always
-    // optimized.
-    const cli = b.addExecutable(.{
-        .name = affected_tests_cli_name,
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/affected_tests_cli.zig"),
-            .target = b.graph.host,
-            .optimize = .safe,
-        }),
-    });
-    b.installArtifact(cli);
 
     // These run the built `jig` around the compiler of this build.
     const wrap_paths = b.addOptions();
@@ -366,16 +380,6 @@ pub fn build(b: *std.Build) void {
     _ = fast_check.addCheckStep(b, .{
         .roots = &.{.{ .name = "jig-check", .root_module = mod }},
     });
-
-    const zloop = b.addExecutable(.{
-        .name = "zloop",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/zloop/cli.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    if (has_posix) b.installArtifact(zloop);
 
     // `zloop` writes `.loop/runner.zig` before it requests this step; kept
     // separate from `check` so standalone `zig build check` needs no runner file.

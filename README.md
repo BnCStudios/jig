@@ -2,7 +2,7 @@
 
 Command line tools that give people and coding agents fast, trustworthy feedback
 on Zig projects. Needs Zig 0.17.1 or newer. The one package it uses, `turret`, is
-fetched by the first build.
+fetched by the first build that needs it.
 
 | Tool | Does |
 |---|---|
@@ -28,6 +28,10 @@ builds all tools into `zig-out/bin/`. To use jig from a build script instead, ad
 it to `build.zig.zon`:
 
     zig fetch --save https://github.com/William-BnCRocks/jig/archive/refs/tags/v0.1.0.tar.gz
+
+Only the program `jig` and the module `codemode` need `turret`. A project that uses
+the other tools or the library does without that download:
+`b.dependency("jig", .{ .codemode = false })`.
 
 Besides the steps below, `jig.fast_check.addCheckStep` adds a `zig build check`
 that only type-checks, for use with `--watch -fincremental`.
