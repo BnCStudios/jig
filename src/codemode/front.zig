@@ -490,7 +490,8 @@ test "PLANTED: a file that could not be put back is in the receipt with its line
 }
 
 test "PLANTED: no edit goes without a receipt when memory runs out" {
-    const script = "jig.edit({ ops: [{ kind: \"exact\", path: \"notes.txt\", old: \"one\", new: \"1\" }], dry_run: false })\njig.pause({ key: \"k\" })";
+    // What it shows is long, so that it takes memory after the edit everywhere.
+    const script = "jig.edit({ ops: [{ kind: \"exact\", path: \"notes.txt\", old: \"one\", new: \"1\" }], dry_run: false })\njig.pause({ key: \"k\", show: \"x\".repeat(50000) })";
     var late: usize = 0;
     for ([_]bool{ false, true }) |is_host| {
         for (0..100_000) |index| {

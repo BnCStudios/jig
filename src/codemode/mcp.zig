@@ -402,8 +402,9 @@ test "the server goes on after lines it cannot use" {
 }
 
 test "PLANTED: a client hears of every edit when memory runs out" {
+    // What it shows is long, so that it takes memory after the edit everywhere.
     const edit_line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"exec\",\"arguments\":{\"script\":" ++
-        "\"jig.edit({ dry_run: false, ops: [{ kind: \\\"exact\\\", path: \\\"a.txt\\\", old: \\\"1\\\", new: \\\"2\\\" }] })\\njig.pause({ key: \\\"k\\\" })\"}}}";
+        "\"jig.edit({ dry_run: false, ops: [{ kind: \\\"exact\\\", path: \\\"a.txt\\\", old: \\\"1\\\", new: \\\"2\\\" }] })\\njig.pause({ key: \\\"k\\\", show: \\\"x\\\".repeat(50000) })\"}}}";
     var late: usize = 0;
     for (0..100_000) |index| {
         var f: Fixture = try .init(&.{.{ .path = "a.txt", .text = "1" }});
@@ -416,7 +417,7 @@ test "PLANTED: a client hears of every edit when memory runs out" {
         defer arena.deinit();
         // Around the arena, which would hide most allocations.
         var failing: testing.FailingAllocator = .init(arena.allocator(), .{ .fail_index = index });
-        var buffer: [4096]u8 = undefined;
+        var buffer: [64 * 1024]u8 = undefined;
         var out: Writer = .fixed(&buffer);
         const has_answer = server.respond(failing.allocator(), edit_line, &out) catch |err| blk: {
             try testing.expectEqual(error.OutOfMemory, err);
