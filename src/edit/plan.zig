@@ -14,6 +14,8 @@ const static_check = @import("../static_check.zig");
 pub const MAX_FILE_BYTES = static_check.MAX_SOURCE_BYTES;
 /// Most operations in one plan.
 pub const MAX_OPS: usize = 256;
+/// Most places that all operations together change.
+pub const MAX_MATCHES: usize = 1024 * 1024;
 /// Most problems reported. More of them would not help to correct a plan.
 pub const MAX_PROBLEMS: usize = 20;
 /// Most lines named when a text is found too often.
@@ -102,6 +104,22 @@ const Span = struct {
     }
 };
 
+const FindError = Allocator.Error || error{TooManyMatches};
+
+/// The places in one file that operations change.
+const Found = struct {
+    arena: Allocator,
+    spans: *std.ArrayList(Span),
+    /// How many more fit, over all files.
+    left: *usize,
+
+    fn add(self: Found, span: Span) FindError!void {
+        if (self.left.* == 0) return error.TooManyMatches;
+        try self.spans.append(self.arena, span);
+        self.left.* -= 1;
+    }
+};
+
 const Problems = struct {
     arena: Allocator,
     list: std.ArrayList(Problem) = .empty,
@@ -152,6 +170,7 @@ pub fn make(gpa: Allocator, arena: Allocator, files: []const File, targets: []co
     @memset(spans, .empty);
     const matches = try arena.alloc(u32, targets.len);
     @memset(matches, 0);
+    var left = MAX_MATCHES;
 
     for (targets, matches, 0..) |*target, *count, index| {
         const op = &target.op;
@@ -165,11 +184,18 @@ pub fn make(gpa: Allocator, arena: Allocator, files: []const File, targets: []co
             const list = &spans[file];
             const first = list.items.len;
             const text = files[file].text;
-            switch (op.kind) {
-                .exact, .replace_all => try findText(arena, text, op, number, list),
-                .rename_ident => try findIdentifier(arena, text, op, number, list),
-                .strip_comments => try findComments(arena, text, number, list),
-            }
+            const found: Found = .{ .arena = arena, .spans = list, .left = &left };
+            (switch (op.kind) {
+                .exact, .replace_all => findText(text, op, number, found),
+                .rename_ident => findIdentifier(arena, text, op, number, found),
+                .strip_comments => findComments(text, number, found),
+            }) catch |err| switch (err) {
+                error.OutOfMemory => |e| return e,
+                error.TooManyMatches => {
+                    try problems.add(.{ .kind = .operation, .op = number, .path = op.path, .message = "the operations change more than MAX_MATCHES places; do less at once" });
+                    return .{ .problems = problems.list.items, .matches = matches };
+                },
+            };
             count.* += @intCast(list.items.len - first);
             for (list.items[first..]) |span| if (lines.items.len < MAX_LINES) try lines.append(arena, positionOf(text, span.start).line);
         }
@@ -210,15 +236,15 @@ fn missing(arena: Allocator, files: []const File, target: *const Target) Allocat
     } else what;
 }
 
-fn findText(arena: Allocator, text: []const u8, op: *const Op, number: u32, spans: *std.ArrayList(Span)) Allocator.Error!void {
+fn findText(text: []const u8, op: *const Op, number: u32, found: Found) FindError!void {
     var from: usize = 0;
     while (std.mem.findPos(u8, text, from, op.old)) |at| {
         from = at + op.old.len;
-        try spans.append(arena, .{ .start = at, .end = from, .new = op.new, .op = number });
+        try found.add(.{ .start = at, .end = from, .new = op.new, .op = number });
     }
 }
 
-fn findIdentifier(arena: Allocator, text: [:0]const u8, op: *const Op, number: u32, spans: *std.ArrayList(Span)) Allocator.Error!void {
+fn findIdentifier(arena: Allocator, text: [:0]const u8, op: *const Op, number: u32, found: Found) FindError!void {
     var tokens: std.zig.Tokenizer = .init(text);
     while (true) {
         const token = tokens.next();
@@ -232,20 +258,20 @@ fn findIdentifier(arena: Allocator, text: [:0]const u8, op: *const Op, number: u
             };
             break :blk std.mem.eql(u8, name, op.old);
         } else std.mem.eql(u8, own, op.old);
-        if (is_same) try spans.append(arena, .{ .start = token.loc.start, .end = token.loc.end, .new = op.new, .op = number });
+        if (is_same) try found.add(.{ .start = token.loc.start, .end = token.loc.end, .new = op.new, .op = number });
     }
 }
 
-fn findComments(arena: Allocator, text: [:0]const u8, number: u32, spans: *std.ArrayList(Span)) Allocator.Error!void {
+fn findComments(text: [:0]const u8, number: u32, found: Found) FindError!void {
     var tokens: std.zig.Tokenizer = .init(text);
     var end: usize = 0;
     while (true) {
         const token = tokens.next();
         // Between two tokens there is only space and plain comments.
-        while (std.mem.findPos(u8, text[0..token.loc.start], end, "//")) |at| end = try cut(arena, text, at, number, spans);
+        while (std.mem.findPos(u8, text[0..token.loc.start], end, "//")) |at| end = try cut(text, at, number, found);
         switch (token.tag) {
             .eof => return,
-            .doc_comment, .container_doc_comment => end = try cut(arena, text, token.loc.start, number, spans),
+            .doc_comment, .container_doc_comment => end = try cut(text, token.loc.start, number, found),
             else => end = token.loc.end,
         }
     }
@@ -253,16 +279,16 @@ fn findComments(arena: Allocator, text: [:0]const u8, number: u32, spans: *std.A
 
 /// Removes the comment at `start`, and its line when nothing else is on it.
 /// Returns where the comment ends.
-fn cut(arena: Allocator, text: []const u8, start: usize, number: u32, spans: *std.ArrayList(Span)) Allocator.Error!usize {
+fn cut(text: []const u8, start: usize, number: u32, found: Found) FindError!usize {
     const end = std.mem.findScalarPos(u8, text, start, '\n') orelse text.len;
     const line = if (std.mem.findScalarLast(u8, text[0..start], '\n')) |at| at + 1 else 0;
     const code = line + std.mem.trimEnd(u8, text[line..start], " \t").len;
     const last = if (code == line) @min(end + 1, text.len) else end;
-    try spans.append(arena, .{ .start = code, .end = last, .new = "", .op = number });
+    try found.add(.{ .start = code, .end = last, .new = "", .op = number });
     return end;
 }
 
-/// Returns null after a conflict.
+/// Returns null after a conflict, or when the new text is too long.
 fn combine(arena: Allocator, file: *const File, spans: []Span, problems: *Problems) Allocator.Error!?[:0]const u8 {
     std.mem.sort(Span, spans, {}, Span.lessThan);
     for (spans[1..], spans[0 .. spans.len - 1]) |span, previous| {
@@ -276,6 +302,13 @@ fn combine(arena: Allocator, file: *const File, spans: []Span, problems: *Proble
             .column = position.column,
             .message = try arena.print("changes text that operation {d} changes too; join them", .{previous.op}),
         });
+        return null;
+    }
+    // Before it is built, which could take far more memory than all files.
+    var size = file.text.len;
+    for (spans) |span| size = size - (span.end - span.start) + span.new.len;
+    if (size > MAX_FILE_BYTES) {
+        try problems.add(.{ .kind = .path, .path = file.path, .message = "the file would be larger than MAX_FILE_BYTES" });
         return null;
     }
     var out: std.ArrayList(u8) = .empty;
@@ -292,10 +325,7 @@ fn combine(arena: Allocator, file: *const File, spans: []Span, problems: *Proble
 /// Parses and formats the new text of a Zig file. Returns null when it is not
 /// valid.
 fn format(gpa: Allocator, arena: Allocator, path: []const u8, text: [:0]const u8, problems: *Problems) Allocator.Error!?[:0]const u8 {
-    if (text.len > MAX_FILE_BYTES) {
-        try problems.add(.{ .kind = .path, .path = path, .message = "the file would be larger than MAX_FILE_BYTES" });
-        return null;
-    }
+    std.debug.assert(text.len <= MAX_FILE_BYTES);
     const mode = modeOf(path) orelse return text;
     var tree = switch (try static_check.parseBounded(gpa, text, mode)) {
         .tree => |tree| tree,
@@ -503,4 +533,15 @@ test "operations that make no sense are refused" {
         .{ .kind = .exact, .path = "a", .old = "x", .count = 0 },
     }) |op| try testing.expect(check(&op) != null);
     try testing.expectEqual(null, check(&.{ .kind = .exact, .path = "a", .old = "x" }));
+}
+
+test "too many places, and too long a result, are refused before they take memory" {
+    const text = try testing.allocator.allocSentinel(u8, MAX_MATCHES / 2 + 1, 0);
+    defer testing.allocator.free(text);
+    @memset(text, 'x');
+    const files = [_]File{.{ .path = "a.txt", .text = text }};
+    const op: Op = .{ .kind = .replace_all, .path = "a.txt", .old = "x", .new = "y" };
+    try (Case{ .files = &files, .ops = &.{ op, op } }).expectProblem(.operation, 1, 0, "the operations change more than MAX_MATCHES places; do less at once");
+    const long: Op = .{ .kind = .replace_all, .path = "a.txt", .old = "x", .new = text };
+    try (Case{ .files = &files, .ops = &.{long} }).expectProblem(.path, null, 0, "the file would be larger than MAX_FILE_BYTES");
 }

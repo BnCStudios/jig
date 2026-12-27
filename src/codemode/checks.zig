@@ -3,8 +3,9 @@
 //!
 //! `non_zig`, `placement` and `static_check` run in this process. `zig` and
 //! `affected_tests` run a build step of the project, because only its build script
-//! knows modules and options. Whether those pass is decided by the exit code alone.
-//! Their output only says where to look.
+//! knows modules and options. Those never pass when the step fails. A step that
+//! passes is not enough for `affected_tests`: its report must also say that no
+//! test failed or was left out.
 
 const std = @import("std");
 const turret = @import("turret");
@@ -101,15 +102,14 @@ const Collector = struct {
 
     fn add(self: *Collector, finding: Finding) Allocator.Error!void {
         defer self.assertInvariants();
+        if (self.findings.items.len < self.limit) {
+            var own = finding;
+            own.path = try self.arena.dupe(u8, finding.path);
+            own.message = try self.arena.dupe(u8, clip(finding.message, MAX_MESSAGE_BYTES));
+            try self.findings.append(self.arena, own);
+        } else self.report.omitted += 1;
+        // Last, so that running out of memory leaves the numbers right.
         if (finding.severity == .@"error") self.report.errors += 1 else self.report.warnings += 1;
-        if (self.findings.items.len >= self.limit) {
-            self.report.omitted += 1;
-            return;
-        }
-        var own = finding;
-        own.path = try self.arena.dupe(u8, finding.path);
-        own.message = try self.arena.dupe(u8, clip(finding.message, MAX_MESSAGE_BYTES));
-        try self.findings.append(self.arena, own);
     }
 };
 
@@ -131,6 +131,7 @@ const Job = struct {
         const host = self.run.host;
         const arena = self.call.arena;
         const list = if (self.args.path) |path| try self.normalized(path) else null;
+        try self.refuseLink(list orelse non_zig.check.allow_file);
         var log: Io.Writer.Allocating = .init(arena);
         const report = non_zig.repo.checkRepo(host.gpa, host.io, arena, host.root, list, .{}, &log.writer) catch |err| return self.unusable(err, log.written());
         for (report.problems) |problem| {
@@ -148,6 +149,7 @@ const Job = struct {
         const host = self.run.host;
         const arena = self.call.arena;
         const path = try self.normalized(self.args.path orelse placement.scan.config_file);
+        for ([_][]const u8{ path, placement.scan.allowance_file, placement.scan.manifest_name }) |own| try self.refuseLink(own);
         var log: Io.Writer.Allocating = .init(arena);
         const config = placement.repo.readConfigIn(host.gpa, host.io, arena, host.root, path, &log.writer) catch |err| return self.unusable(err, log.written());
         if (!try placement.prove.proveConfig(host.gpa, &config, &log.writer)) return self.call.fail("the contract in {s} is not proved: {s}", .{ path, log.written() });
@@ -265,7 +267,16 @@ const Job = struct {
             .passed, .passed_unrecorded => {},
         };
         self.out.report.passed = succeeded and is_complete and self.out.report.errors == 0;
-        if (!self.out.report.passed) try self.explain(&result, step);
+        if (self.out.report.passed) return;
+        if (!succeeded) return self.explain(&result, step);
+        if (self.out.report.errors == 0) try self.out.add(.{
+            .severity = .@"error",
+            .rule = "test",
+            .path = "",
+            .line = 0,
+            .column = 0,
+            .message = try self.call.arena.print("the step `{s}` passed, but its report has tests that did not run", .{step}),
+        });
     }
 
     /// The step to run. Any other than the usual one can do anything, so it takes
@@ -350,6 +361,16 @@ const Job = struct {
         return plain;
     }
 
+    /// The checks read their own files, and would follow a link out of the repo. One
+    /// that is missing is for them to report.
+    fn refuseLink(self: Job, path: []const u8) !void {
+        _ = paths.statPlain(self.run.host.io, self.run.host.root, path) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => {},
+            error.LinkInPath => return self.call.fail("`{s}` goes through a link; name the file itself", .{path}),
+            else => return self.unusable(err, path),
+        };
+    }
+
     /// For an error that says nothing about the code. It must never look like a
     /// check that passed or failed.
     fn unusable(self: Job, err: anyerror, log: []const u8) (error{ToolFailed} || Allocator.Error || Io.Cancelable) {
@@ -360,6 +381,28 @@ const Job = struct {
         };
     }
 };
+
+test "running out of memory leaves the numbers of a report right" {
+    for (0..3) |index| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        // Around the arena, which would hide most allocations.
+        var failing: std.testing.FailingAllocator = .init(arena.allocator(), .{ .fail_index = index });
+        var collector: Collector = .{ .arena = failing.allocator(), .limit = 1, .report = .{
+            .kind = .zig,
+            .passed = false,
+            .checked = 0,
+            .skipped = 0,
+            .errors = 0,
+            .warnings = 0,
+            .findings = &.{},
+            .omitted = 0,
+        } };
+        const finding: Finding = .{ .severity = .@"error", .rule = "x", .path = "a", .line = 1, .column = 1, .message = "m" };
+        try std.testing.expectError(error.OutOfMemory, collector.add(finding));
+        try std.testing.expectEqual(0, collector.report.errors);
+    }
+}
 
 test clip {
     try std.testing.expectEqualStrings("ab", clip("ab", 2));

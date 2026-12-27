@@ -35,6 +35,9 @@ pub const Host = struct {
     options: Options = .{},
 };
 
+/// A file that a script changed.
+pub const FileState = struct { path: []const u8, sha256: []const u8 };
+
 /// One script, from its start or from where it was resumed to where it ended or
 /// paused. The record of what it changed is kept outside of the script, so that
 /// no error in there, and no limit on its output, can lose it.
@@ -52,6 +55,8 @@ pub const Run = struct {
     rejected: u32 = 0,
     /// The files that changed, with the SHA-256 of their latest text.
     files: std.array_hash_map.String([]const u8) = .empty,
+    /// Room for a copy of `files`, so that telling them needs no memory.
+    states: []FileState = &.{},
     /// What the script wants to show while it is paused, as JSON.
     shown: ?[]const u8 = null,
 
@@ -63,6 +68,7 @@ pub const Run = struct {
     pub fn assertInvariants(self: *const Run) void {
         std.debug.assert(self.calls <= self.host.options.max_calls);
         std.debug.assert(self.files.count() == 0 or self.edits + self.rejected > 0);
+        std.debug.assert(self.files.count() <= self.states.len);
     }
 
     /// Counts a call, and refuses it when the script has used up its share.
@@ -90,6 +96,7 @@ pub const Run = struct {
             to.sha256 = try self.arena.dupe(u8, from.sha256);
         }
         try self.files.ensureUnusedCapacity(self.arena, files.len);
+        self.states = try self.arena.alloc(FileState, self.files.count() + files.len);
         try self.checkTime(call);
         try prepared.commitTo(call.arena, self.host.io, self.host.root);
         // After a failure this is a part of the files, in the same order.
@@ -98,6 +105,7 @@ pub const Run = struct {
             while (!std.mem.eql(u8, files[at].path, changed.path)) at += 1;
             if (prepared.receipt.applied) self.files.putAssumeCapacity(files[at].path, files[at].sha256);
         }
+        // Also after a failure that left some files changed.
         if (prepared.receipt.applied) self.diff_lines += prepared.receipt.diff_lines;
         if (!prepared.receipt.ok) {
             self.rejected += 1;

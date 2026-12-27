@@ -2,7 +2,8 @@
 //!
 //! Every new text is first written to a temporary file next to its target and
 //! flushed to disk. Only then are the files renamed into place, one after the
-//! other. When a rename fails, the files before it get their old text back.
+//! other. When a rename fails, the files before it get their old text back. The
+//! ones where that fails too are in `Failure.stuck`.
 //!
 //! No common file system renames several files at once. A crash of the machine or
 //! a kill between two renames therefore leaves some files new and the rest old.

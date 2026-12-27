@@ -1,4 +1,5 @@
-//! edit: changes to several files that happen completely or not at all.
+//! edit: changes to several files that happen completely or not at all, unless a
+//! file cannot be put back after a failure, which the receipt says.
 //!
 //! `prepare` works out the new texts in memory and refuses the whole list of
 //! operations when one of them does not fit, or when a Zig file would no longer
@@ -168,12 +169,14 @@ const Reader = struct {
     io: Io,
     root: Io.Dir,
     files: std.ArrayList(plan.File) = .empty,
+    stats: std.ArrayList(Io.File.Stat) = .empty,
     known: std.StringHashMapUnmanaged(u32) = .empty,
     total_bytes: usize = 0,
     problems: std.ArrayList(Problem) = .empty,
 
     pub fn assertInvariants(self: *const Reader) void {
         std.debug.assert(self.files.items.len <= MAX_FILES);
+        std.debug.assert(self.files.items.len == self.stats.items.len);
         std.debug.assert(self.problems.items.len <= plan.MAX_PROBLEMS);
     }
 
@@ -205,15 +208,36 @@ const Reader = struct {
                 continue;
             }
             if (self.files.items.len == MAX_FILES) return self.explain(number, op.path, error.TooManyFiles);
+            const stat = paths.statPlain(self.io, self.root, path) catch |err| return self.explain(number, path, err);
             const text = paths.load(self.io, self.arena, self.root, path, plan.MAX_FILE_BYTES) catch |err| return self.explain(number, path, err);
             self.total_bytes += text.len;
             if (self.total_bytes > MAX_TOTAL_BYTES) return self.explain(number, op.path, error.TooManyFiles);
+            const file: plan.File = .{ .path = path, .text = text };
+            if (self.aliasOf(&file, &stat)) |other| {
+                try self.refuse(number, path, try self.arena.print("this is the same file as `{s}`; use one name for it", .{other}));
+                return &.{};
+            }
             const index: u32 = @intCast(self.files.items.len);
-            try self.files.append(self.arena, .{ .path = path, .text = text });
+            try self.stats.ensureUnusedCapacity(self.arena, 1);
+            try self.files.append(self.arena, file);
+            self.stats.appendAssumeCapacity(stat);
             try self.known.put(self.arena, path, index);
             try indexes.append(self.arena, index);
         }
         return indexes.items;
+    }
+
+    /// Another name under which the same file was read. On many systems, `a.txt` and
+    /// `A.txt` are one, and of two edits the second would undo the first.
+    fn aliasOf(self: *const Reader, file: *const plan.File, stat: *const Io.File.Stat) ?[]const u8 {
+        for (self.files.items, self.stats.items) |*other, *known| {
+            // The number is unique on one file system only.
+            if (known.inode != stat.inode or !std.mem.eql(u8, other.text, file.text)) continue;
+            // A hard link is a file of its own as soon as one of them is replaced.
+            if (stat.nlink > 1 and !std.ascii.eqlIgnoreCase(other.path, file.path)) continue;
+            return other.path;
+        }
+        return null;
     }
 
     fn explain(self: *Reader, number: u32, path: []const u8, err: anyerror) (Allocator.Error || Io.Cancelable)![]const u32 {
@@ -348,6 +372,35 @@ test "a path that leaves the repo spoils the whole list" {
     f.tmp.dir.symLink(testing.io, "a.txt", "link.txt", .{}) catch return error.SkipZigTest;
     const receipt = try f.apply(&.{.{ .kind = .exact, .path = "link.txt", .old = "x", .new = "y" }});
     try testing.expectEqualStrings("the path goes through a link; name the file itself", receipt.problems[0].message);
+}
+
+test "two names of one file are refused, and two files are not" {
+    var f: Fixture = try .init(&.{ .{ .path = "A.txt", .text = "a=1\nb=1\n" }, .{ .path = "x.txt", .text = "a=1\nb=1\n" } });
+    defer f.deinit();
+    const ops = [_]Op{
+        .{ .kind = .exact, .path = "A.txt", .old = "a=1", .new = "a=2" },
+        .{ .kind = .exact, .path = "a.txt", .old = "b=1", .new = "b=2" },
+        .{ .kind = .exact, .path = "x.txt", .old = "b=1", .new = "b=2" },
+    };
+    // Where case counts, a hard link stands in for the other name.
+    f.tmp.dir.hardLink("A.txt", f.tmp.dir, "a.txt", testing.io, .{}) catch |err| switch (err) {
+        error.PathAlreadyExists => {},
+        else => return error.SkipZigTest,
+    };
+    const refusal = try f.apply(ops[0..2]);
+    try testing.expect(!refusal.ok);
+    try testing.expectEqual(1, refusal.problems[0].op);
+    try testing.expectEqualStrings("this is the same file as `A.txt`; use one name for it", refusal.problems[0].message);
+    try f.expect("A.txt", "a=1\nb=1\n");
+
+    // Other hard links, and files with the same text, are edited one by one.
+    f.tmp.dir.hardLink("A.txt", f.tmp.dir, "link.txt", testing.io, .{}) catch return error.SkipZigTest;
+    var link = ops[1];
+    link.path = "link.txt";
+    try testing.expect((try f.apply(&.{ ops[0], link, ops[2] })).ok);
+    try f.expect("A.txt", "a=2\nb=1\n");
+    try f.expect("link.txt", "a=1\nb=2\n");
+    try f.expect("x.txt", "a=1\nb=2\n");
 }
 
 test "stripping a tree without comments changes nothing" {

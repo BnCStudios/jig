@@ -23,7 +23,7 @@ const DiscoverArgs = struct { query: []const u8 = "" };
 const discover_text = "Show the signatures of the jig functions, with their results. No query: all of them.";
 const exec_text = "Run one script that works on this repo, and return only what you need, as JSON. Do steps that follow each other in one script: search, edit, check, then return a few rows.\n" ++
     turret.mcp.LANGUAGE ++ "\n";
-const reads_text = "This server only reads: jig.edit takes dry_run: true only.";
+const reads_text = "This server does not edit: jig.edit takes dry_run: true only. jig.check still runs the build steps check and test-affected.";
 const writes_text = "This server may write files. A script that fails later keeps the edits it made; the receipt lists them.";
 const example =
     \\let r = jig.edit({ dry_run: true, ops: [{ kind: "rename_ident", path: "src", old: "count", new: "total" }] })
@@ -145,7 +145,8 @@ pub const Server = struct {
                 .@"resume" => resume_text,
             },
             .inputSchema = schemaOf(tool),
-            .annotations = .{ .readOnlyHint = tool == .discover or !may_write, .destructiveHint = tool != .discover and may_write },
+            // Also without edits, `jig.check` runs the build script and the tests.
+            .annotations = .{ .readOnlyHint = tool == .discover, .destructiveHint = tool != .discover and may_write },
         });
         try json.endArray();
         try json.endObject();
@@ -270,7 +271,9 @@ test "the protocol, and three tools with the whole API in one description" {
     for ([_][]const u8{ "jig.find({", "jig.symbols({", "jig.read({", "jig.edit({", "jig.check({", "jig.pause({", reads_text }) |part| {
         try testing.expect(std.mem.find(u8, tools[1].get("description").?.string, part) != null);
     }
-    try testing.expect(tools[1].get("annotations").?.get("readOnlyHint").?.bool);
+    for (tools, [_]bool{ true, false, false }) |tool, is_read_only| {
+        try testing.expectEqual(is_read_only, tool.get("annotations").?.get("readOnlyHint").?.bool);
+    }
 
     // Whatever is malformed is refused, also when it names one of the tools.
     const Case = struct { []const u8, []const u8 };

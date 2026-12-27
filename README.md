@@ -478,8 +478,8 @@ return jig.check({ kind: "zig" }).findings
 
 - `jig exec [--allow-mutate] <file|->`, or `-e <script>` - run a script; exits `0`
   when it is done, `1` when it failed, `2` for wrong usage, `3` when it is paused
-- `jig resume <snapshot> <wait-key> [<json>|--error <text>]` - go on with a paused
-  one; `--` ends the options, for a key such as `--help`
+- `jig resume [--allow-mutate] <snapshot> <wait-key> [<json>|--error <text>]` - go on
+  with a paused one; `--` ends the options, for a key such as `--help`
 - `jig discover [<words>...]` - show the signatures
 - `jig mcp [--allow-mutate]` - serve `exec`, `resume` and `discover` over MCP on stdio
 
@@ -499,11 +499,14 @@ through a link or lead into `.git`, caches and fetched packages are refused.
 
 Every answer has a receipt with the SHA-256 of each file that the script changed.
 It is recorded outside of the script, so it is there also when the script fails
-later, runs out of time or returns too much. `zig` and `affected_tests` pass by exit
-code only, never by what they print.
+later, runs out of time or returns too much. `zig` and `affected_tests` never pass
+when the build step fails, whatever it prints. `affected_tests` also needs a report in
+which every target passed, or was skipped because its last pass still counts.
 
 A paused script is kept in `.jig-cache/codemode/`, which ignores itself in git, with
-all its variables. It can go on in another process, and only once.
+all its variables. It can go on in another process, and only once. It does not keep
+`--allow-mutate`: when the rest of it writes, `resume` needs the option too. Without
+it, the edit is refused and the paused script is used up, so start it again.
 
 `zig build eval-codemode` measures the example above, with `static_check` as the
 check, on a copy of four files of jig, over MCP:
@@ -535,8 +538,9 @@ nothing is written. Changed Zig files are formatted like `zig fmt` does.
   field or local of the same name, and does not notice when `new` is taken. Follow
   it with `jig.check({ kind: "zig" })`.
 - Files are replaced one by one, each from a finished temporary file. When one
-  cannot be replaced, the ones before it get their old text back. A crash or a kill
-  between two of them leaves some files new and the rest old.
+  cannot be replaced, the ones before it get their old text back. If that fails too,
+  the receipt has `applied: true` and lists the files that are still changed. A crash
+  or a kill between two of them leaves some files new and the rest old.
 
 As a library, these are `jig.edit` and `jig.codemode`.
 

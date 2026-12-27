@@ -41,6 +41,15 @@ pub fn problem(path: []const u8) ?[]const u8 {
     return null;
 }
 
+/// The files of a repo never include tool state. As a file, `.git` stands in
+/// linked worktrees and submodules.
+fn isInToolState(path: []const u8) bool {
+    var components = std.mem.splitScalar(u8, path, '/');
+    return while (components.next()) |component| {
+        if (isToolState(component)) break true;
+    } else false;
+}
+
 /// Also under the other names that some file systems accept for `.git`.
 fn isToolState(component: []const u8) bool {
     const plain = std.mem.trimEnd(u8, component, ". ");
@@ -141,7 +150,7 @@ pub fn expand(io: Io, arena: Allocator, root: Io.Dir, pattern: []const u8) Expan
     const all = try non_zig.repo.collectFiles(io, arena, root, &excluded);
     var files: std.ArrayList([]const u8) = .empty;
     for (all) |path| {
-        if (!matches(glob, path)) continue;
+        if (!matches(glob, path) or isInToolState(path)) continue;
         const stat = root.statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => |e| return e,
@@ -201,8 +210,8 @@ test "a glob, a directory and a file name what is behind them, but no links" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    for ([_][]const u8{ "src/deep", ".git" }) |dir| try tmp.dir.createDirPath(testing.io, dir);
-    for ([_][]const u8{ "build.zig", "src/b.zig", "src/deep/a.zig", "src/notes.txt", ".git/x.zig" }) |path| {
+    for ([_][]const u8{ "src/deep", ".git", "module" }) |dir| try tmp.dir.createDirPath(testing.io, dir);
+    for ([_][]const u8{ "build.zig", "src/b.zig", "src/deep/a.zig", "src/notes.txt", ".git/x.zig", "module/.git" }) |path| {
         try tmp.dir.writeFile(testing.io, .{ .sub_path = path, .data = path });
     }
     const Case = struct { []const u8, []const []const u8 };

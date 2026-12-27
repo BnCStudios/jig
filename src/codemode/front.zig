@@ -75,16 +75,15 @@ pub const Receipt = struct {
     gas: u64 = 0,
     /// Edits that are on disk.
     edits: ?u32 = null,
+    /// Of all changes that are on disk.
     diff_lines: ?u32 = null,
     /// Every file that changed, with its latest text.
-    files: ?[]const FileState = null,
+    files: ?[]const run_ns.FileState = null,
     /// Edits that did not fit or could not be written.
     rejected: ?u32 = null,
     /// Edits refused for want of --allow-mutate.
     denied: ?u32 = null,
     log: ?[]const []const u8 = null,
-
-    pub const FileState = struct { path: []const u8, sha256: []const u8 };
 
     /// Whether it says more than that the script ran.
     pub fn hasNews(self: *const Receipt) bool {
@@ -165,30 +164,31 @@ pub const Front = struct {
         };
     }
 
-    fn tell(self: *Front, run: *const Run, result: Allocator.Error!turret.engine.Report) Allocator.Error!Answer {
+    /// Cannot fail, because nobody would hear of the edits then.
+    fn tell(self: *Front, run: *const Run, result: Allocator.Error!turret.engine.Report) Answer {
         const report = result catch turret.engine.Report{ .outcome = .{ .failed = "OutOfMemory: this host ran out of memory; what the receipt lists has happened" } };
         return .{
             .outcome = switch (report.outcome) {
                 .done => |json| .{ .done = json },
                 .failed => |reason| .{ .failed = reason },
-                .suspended => |suspended| if (try self.keep(suspended.snapshot)) |id| .{ .paused = .{
-                    .snapshot = try run.arena.dupe(u8, &id),
+                .suspended => |suspended| if (self.keep(run.arena, suspended.snapshot)) |id| .{ .paused = .{
+                    .snapshot = id,
                     .wait_key = suspended.wait_key,
                     .show = if (run.shown) |shown| .{ .text = shown } else null,
                 } } else .{ .failed = "the paused script could not be saved in " ++ state_path ++ ", so it cannot be resumed; what the receipt lists has happened" },
             },
-            .receipt = try receiptOf(run, &report),
+            .receipt = receiptOf(run, &report),
         };
     }
 
-    fn receiptOf(run: *const Run, report: *const turret.engine.Report) Allocator.Error!Receipt {
-        const files = try run.arena.alloc(Receipt.FileState, run.files.count());
+    fn receiptOf(run: *const Run, report: *const turret.engine.Report) Receipt {
+        const files = run.states[0..run.files.count()];
         for (files, run.files.keys(), run.files.values()) |*file, path, sha256| file.* = .{ .path = path, .sha256 = sha256 };
         return .{
             .calls = run.calls,
             .gas = report.gas_used,
             .edits = if (run.edits > 0) run.edits else null,
-            .diff_lines = if (run.edits > 0) run.diff_lines else null,
+            .diff_lines = if (files.len > 0) run.diff_lines else null,
             .files = if (files.len > 0) files else null,
             .rejected = if (run.rejected > 0) run.rejected else null,
             .denied = if (run.denied > 0) run.denied else null,
@@ -196,9 +196,12 @@ pub const Front = struct {
         };
     }
 
-    fn keep(self: *Front, snapshot: []const u8) Allocator.Error!?Store.Id {
+    /// Returns the handle of the snapshot, or null when it could not be saved.
+    fn keep(self: *Front, arena: Allocator, snapshot: []const u8) ?[]const u8 {
         self.openStore(true) catch return null;
-        return self.store.put(snapshot);
+        const id = arena.create(Store.Id) catch return null;
+        id.* = (self.store.put(snapshot) catch return null) orelse return null;
+        return id;
     }
 
     fn openStore(self: *Front, may_create: bool) !void {
@@ -465,6 +468,56 @@ test "calls and time are limited" {
     _ = try f.expectFailed(.{ .max_ms = 0 }, "jig.find({ path: \"notes.txt\" })", "the time of this script is over");
 }
 
+test "PLANTED: a file that could not be put back is in the receipt with its lines" {
+    var f: Fixture = try .init(&sources);
+    defer f.deinit();
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "zz.txt", .data = "one\n" });
+    // The second file is not replaced, and the first one not put back.
+    var faulty: edit.commit.Faulty = .{ .vtable = undefined, .first = 1, .count = 2 };
+    var host = f.host(writes);
+    host.io = faulty.io();
+    var front: Front = .init(host);
+    defer front.deinit();
+    const answer = try front.exec(f.arena.allocator(), &.{ .script = "jig.edit({ ops: [{ kind: \"replace_all\", path: \"*.txt\", old: \"one\", new: \"1\" }], dry_run: false }).ok" });
+    try testing.expectEqualStrings("false", answer.outcome.done);
+    try testing.expectEqual(null, answer.receipt.edits);
+    try testing.expectEqual(1, answer.receipt.rejected);
+    try testing.expectEqual(2, answer.receipt.diff_lines);
+    try testing.expectEqual(1, answer.receipt.files.?.len);
+    try testing.expectEqualStrings("notes.txt", answer.receipt.files.?[0].path);
+    try f.expectFile("notes.txt", "1\nTwo\nthree");
+    try f.expectFile("zz.txt", "one\n");
+}
+
+test "PLANTED: no edit goes without a receipt when memory runs out" {
+    const script = "jig.edit({ ops: [{ kind: \"exact\", path: \"notes.txt\", old: \"one\", new: \"1\" }], dry_run: false })\njig.pause({ key: \"k\" })";
+    var late: usize = 0;
+    for ([_]bool{ false, true }) |is_host| {
+        for (0..100_000) |index| {
+            var f: Fixture = try .init(&sources);
+            defer f.deinit();
+            var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = index });
+            var arena: std.heap.ArenaAllocator = .init(if (is_host) testing.allocator else failing.allocator());
+            defer arena.deinit();
+            var host = f.host(writes);
+            if (is_host) host.gpa = failing.allocator();
+            var front: Front = .init(host);
+            defer front.deinit();
+            const answer = try front.exec(arena.allocator(), &.{ .script = script });
+            const text = try f.tmp.dir.readFileAlloc(testing.io, "notes.txt", f.arena.allocator(), .limited(100));
+            const is_changed = !std.mem.eql(u8, text, "one\nTwo\nthree");
+            try testing.expectEqual(is_changed, answer.receipt.files != null);
+            if (!failing.has_induced_failure) {
+                try testing.expect(is_changed and answer.outcome == .paused);
+                break;
+            }
+            late += @intFromBool(is_changed);
+        } else return error.TooManyAllocations;
+    }
+    // Some of them ran out only after the edit.
+    try testing.expect(late > 0);
+}
+
 /// Is an hour late after some looks at it.
 const LateClock = struct {
     vtable: Io.VTable = undefined,
@@ -547,6 +600,21 @@ test "checks in this process give findings of one shape" {
         .{ "{ kind: \"zig\", path: \"src\" }", "`path` is not for zig" },
         .{ "{ kind: \"non_zig\", step: \"x\" }", "`step` is for zig" },
     }) |case| _ = try f.expectFailed(.{}, try f.arena.allocator().print("jig.check({s})", .{case[0]}), case[1]);
+
+    // What a link leads to is not read, whether it is named or the usual file.
+    var outside = testing.tmpDir(.{});
+    defer outside.cleanup();
+    try outside.dir.writeFile(testing.io, .{ .sub_path = "a.zon", .data = "planted-outside" });
+    const target = try outside.dir.realPathFileAlloc(testing.io, ".", f.arena.allocator());
+    f.tmp.dir.symLink(testing.io, target, "dir", .{ .is_directory = true }) catch return error.SkipZigTest;
+    const file = try std.fs.path.join(f.arena.allocator(), &.{ target, "a.zon" });
+    for ([_][]const u8{ "link.zon", "non_zig_allow.zon", "placement.allow.zon" }) |name| {
+        f.tmp.dir.symLink(testing.io, file, name, .{}) catch return error.SkipZigTest;
+    }
+    for ([_][]const u8{
+        "{ kind: \"non_zig\", path: \"link.zon\" }",   "{ kind: \"non_zig\", path: \"dir/a.zon\" }",   "{ kind: \"non_zig\" }",
+        "{ kind: \"placement\", path: \"link.zon\" }", "{ kind: \"placement\", path: \"dir/a.zon\" }", "{ kind: \"placement\" }",
+    }) |args| _ = try f.expectFailed(.{}, try f.arena.allocator().print("jig.check({s})", .{args}), "goes through a link");
 }
 
 test "an answer is one JSON object" {
