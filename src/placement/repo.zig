@@ -178,6 +178,12 @@ fn collectFiles(gpa: Allocator, io: Io, arena: Allocator, rules: []const contrac
 
 fn copiedManifest(gpa: Allocator, io: Io, arena: Allocator, rules: []const contract.Rule, dir: Io.Dir, parent: []const u8) !?[]const u8 {
     if (parent.len == 0) return null;
+    // A link is no file of the repo, here as in `collectFiles`.
+    const stat = dir.statFile(io, scan.manifest_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    if (stat.kind != .file) return null;
     const text = dir.readFileAllocOptions(io, scan.manifest_name, gpa, .limited(MAX_TEXT_BYTES), .of(u8), 0) catch |err| switch (err) {
         // The scan reads it again and reports any other trouble.
         error.FileNotFound, error.StreamTooLong, error.IsDir => return null,

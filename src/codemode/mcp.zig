@@ -65,12 +65,22 @@ pub const Server = struct {
         self.base.store.deinit();
     }
 
-    /// Answers one message, or returns null if it needs no answer.
+    /// Writes the answer to one message, and returns whether it needs one. When
+    /// memory runs out, nothing is written, and no script has changed anything.
+    pub fn respond(self: *Server, arena: Allocator, line: []const u8, out: *Writer) (Allocator.Error || Writer.Error)!bool {
+        if (try requestOf(arena, line)) |request| {
+            try self.answer(arena, &request, out);
+            return true;
+        }
+        try out.writeAll(try self.base.handle(arena, line) orelse return false);
+        return true;
+    }
+
+    /// Like `respond`, with the answer in memory, so an edit can be lost with it.
     pub fn handle(self: *Server, arena: Allocator, line: []const u8) Allocator.Error!?[]const u8 {
-        const request = try requestOf(arena, line) orelse return self.base.handle(arena, line);
         var out: Writer.Allocating = .init(arena);
-        self.answer(arena, &request, &out.writer) catch return error.OutOfMemory;
-        return out.written();
+        const has_answer = self.respond(arena, line, &out.writer) catch return error.OutOfMemory;
+        return if (has_answer) out.written() else null;
     }
 
     const Request = struct { id: Data, method: union(enum) { list, call: struct { tool: Tool, args: Data } } };
@@ -106,9 +116,21 @@ pub const Server = struct {
         return own == .string and std.mem.eql(u8, own.string, text);
     }
 
-    fn answer(self: *Server, arena: Allocator, request: *const Request, out: *Writer) !void {
+    const Reply = union(enum) {
+        list: Raw,
+        text: struct { text: []const u8, is_error: bool },
+        answer: front_ns.Answer,
+    };
+
+    fn answer(self: *Server, arena: Allocator, request: *const Request, out: *Writer) (Allocator.Error || Writer.Error)!void {
         var id: Writer.Allocating = .init(arena);
-        try turret.data.writeJson(request.id, &id.writer);
+        turret.data.writeJson(request.id, &id.writer) catch return error.OutOfMemory;
+        const reply: Reply = switch (request.method) {
+            .list => .{ .list = .{ .text = self.list(arena) catch return error.OutOfMemory } },
+            .call => |call| try self.invoke(arena, call.tool, call.args),
+        };
+        // From here on nothing takes memory: a script may have changed files, and the
+        // receipt must arrive.
         var json: Json = .{ .writer = out, .options = .{ .emit_null_optional_fields = false } };
         try json.beginObject();
         try json.objectField("jsonrpc");
@@ -116,14 +138,20 @@ pub const Server = struct {
         try json.objectField("id");
         try json.write(Raw{ .text = id.written() });
         try json.objectField("result");
-        switch (request.method) {
-            .list => try self.list(arena, &json),
-            .call => |call| try self.invoke(arena, call.tool, call.args, &json),
+        switch (reply) {
+            .list => |tools| try json.write(tools),
+            .text => |own| try finish(&json, .{ .text = own.text }, null, own.is_error),
+            .answer => |own| try finish(&json, switch (own.outcome) {
+                .done, .failed => |text| .{ .text = text },
+                .paused => |paused| .{ .paused = paused },
+            }, if (own.receipt.hasNews()) &own.receipt else null, own.outcome == .failed),
         }
         try json.endObject();
     }
 
-    fn list(self: *const Server, arena: Allocator, json: *Json) !void {
+    fn list(self: *const Server, arena: Allocator) ![]const u8 {
+        var out: Writer.Allocating = .init(arena);
+        var json: Json = .{ .writer = &out.writer, .options = .{ .emit_null_optional_fields = false } };
         const may_write = self.front.host.options.allow_mutate;
         var signatures: Writer.Allocating = .init(arena);
         for (@import("api.zig").registry.signatures) |signature| {
@@ -150,49 +178,83 @@ pub const Server = struct {
         });
         try json.endArray();
         try json.endObject();
+        return out.written();
     }
 
-    fn invoke(self: *Server, arena: Allocator, tool: Tool, args: Data, json: *Json) !void {
+    fn invoke(self: *Server, arena: Allocator, tool: Tool, args: Data) Allocator.Error!Reply {
         var problem: Writer.Allocating = .init(arena);
         const result = switch (tool) {
             .discover => blk: {
                 const own = turret.registry.read(DiscoverArgs, arena, args, &problem.writer) catch |err| break :blk err;
                 var text: Writer.Allocating = .init(arena);
-                try self.front.discover(own.query, &text.writer);
-                return finish(json, &.{text.written()}, false);
+                self.front.discover(own.query, &text.writer) catch return error.OutOfMemory;
+                return .{ .text = .{ .text = text.written(), .is_error = false } };
             },
             .exec => if (turret.registry.read(front_ns.ExecArgs, arena, args, &problem.writer)) |own| self.front.exec(arena, &own) else |err| err,
             .@"resume" => if (turret.registry.read(front_ns.ResumeArgs, arena, args, &problem.writer)) |own| self.front.@"resume"(arena, &own) else |err| err,
         } catch |err| switch (err) {
             // An agent can correct wrong arguments only if it sees them as a result.
-            error.TypeMismatch => return finish(json, &.{problem.written()}, true),
-            else => |e| return e,
+            error.TypeMismatch => return .{ .text = .{ .text = problem.written(), .is_error = true } },
+            else => return error.OutOfMemory,
         };
-        const text = switch (result.outcome) {
-            .done, .failed => |text| text,
-            .paused => |paused| try Json.valueAlloc(arena, .{
+        return .{ .answer = result };
+    }
+
+    const First = union(enum) { text: []const u8, paused: front_ns.Paused };
+
+    fn finish(json: *Json, first: First, receipt: ?*const front_ns.Receipt, is_error: bool) Writer.Error!void {
+        try json.beginObject();
+        try json.objectField("content");
+        try json.beginArray();
+        switch (first) {
+            .text => |text| try json.write(.{ .type = "text", .text = text }),
+            .paused => |paused| try writeInText(json, .{
                 .paused = true,
                 .snapshot = paused.snapshot,
                 .wait_key = paused.wait_key,
                 .show = paused.show,
-            }, .{ .emit_null_optional_fields = false }),
-        };
-        const receipt = try Json.valueAlloc(arena, result.receipt, .{ .emit_null_optional_fields = false });
-        const texts = [_][]const u8{ text, receipt };
-        try finish(json, texts[0..if (result.receipt.hasNews()) 2 else 1], result.outcome == .failed);
-    }
-
-    fn finish(json: *Json, texts: []const []const u8, is_error: bool) !void {
-        try json.beginObject();
-        try json.objectField("content");
-        try json.beginArray();
-        for (texts) |text| try json.write(.{ .type = "text", .text = text });
+            }),
+        }
+        if (receipt) |own| try writeInText(json, own.*);
         try json.endArray();
         if (is_error) {
             try json.objectField("isError");
             try json.write(true);
         }
         try json.endObject();
+    }
+};
+
+/// Writes a content item whose text is `value` as JSON.
+fn writeInText(json: *Json, value: anytype) Writer.Error!void {
+    try json.beginObject();
+    try json.objectField("type");
+    try json.write("text");
+    try json.objectField("text");
+    try json.beginWriteRaw();
+    try json.writer.writeByte('"');
+    var quoted: Quoted = .{ .out = json.writer };
+    try Json.value(value, .{ .emit_null_optional_fields = false }, &quoted.writer);
+    try json.writer.writeByte('"');
+    json.endWriteRaw();
+    try json.endObject();
+}
+
+/// Hands on what is written to it as a part of a JSON string, without a buffer.
+const Quoted = struct {
+    out: *Writer,
+    writer: Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
+
+    fn drain(writer: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+        const self: *Quoted = @alignCast(@fieldParentPtr("writer", writer));
+        var count: usize = 0;
+        for (data, 1..) |bytes, number| {
+            for (0..if (number == data.len) splat else 1) |_| {
+                try Json.encodeJsonStringChars(bytes, .{}, self.out);
+                count += bytes.len;
+            }
+        }
+        return count;
     }
 };
 
@@ -216,11 +278,14 @@ pub fn serve(server: *Server, gpa: Allocator, in: *Io.Reader, out: *Writer) erro
         } orelse return;
         const text = std.mem.trim(u8, line, " \t\r");
         if (text.len == 0) continue;
-        const answer = server.handle(arena.allocator(), text) catch {
-            try refuse(out, -32603, "the server is out of memory");
-            continue;
-        } orelse continue;
-        try out.writeAll(answer);
+        const has_answer = server.respond(arena.allocator(), text, out) catch |err| switch (err) {
+            error.WriteFailed => |e| return e,
+            error.OutOfMemory => {
+                try refuse(out, -32603, "the server is out of memory");
+                continue;
+            },
+        };
+        if (!has_answer) continue;
         try out.writeByte('\n');
         try out.flush();
     }
@@ -334,4 +399,43 @@ test "the server goes on after lines it cannot use" {
     try serve(&server, testing.allocator, &limited.interface, &out.writer);
     var lines = std.mem.splitScalar(u8, out.written(), '\n');
     for ([_][]const u8{ "-32700", "-32600", "\"result\"" }) |expected| try testing.expect(std.mem.find(u8, lines.next().?, expected) != null);
+}
+
+test "PLANTED: a client hears of every edit when memory runs out" {
+    const edit_line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"exec\",\"arguments\":{\"script\":" ++
+        "\"jig.edit({ dry_run: false, ops: [{ kind: \\\"exact\\\", path: \\\"a.txt\\\", old: \\\"1\\\", new: \\\"2\\\" }] })\\njig.pause({ key: \\\"k\\\" })\"}}}";
+    var late: usize = 0;
+    for (0..100_000) |index| {
+        var f: Fixture = try .init(&.{.{ .path = "a.txt", .text = "1" }});
+        defer f.deinit();
+        var front: Front = .init(f.host(.{ .allow_mutate = true }));
+        defer front.deinit();
+        var server: Server = .init(&front, "1");
+        defer server.deinit();
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        // Around the arena, which would hide most allocations.
+        var failing: testing.FailingAllocator = .init(arena.allocator(), .{ .fail_index = index });
+        var buffer: [4096]u8 = undefined;
+        var out: Writer = .fixed(&buffer);
+        const has_answer = server.respond(failing.allocator(), edit_line, &out) catch |err| blk: {
+            try testing.expectEqual(error.OutOfMemory, err);
+            break :blk false;
+        };
+        const text = try f.tmp.dir.readFileAlloc(testing.io, "a.txt", f.arena.allocator(), .limited(100));
+        const is_changed = std.mem.eql(u8, text, "2");
+        try testing.expectEqual(has_answer, out.end > 0);
+        if (is_changed) {
+            const content = (try turret.data.parseJson(f.arena.allocator(), out.buffered())).get("result").?.get("content").?.list;
+            const receipt = try turret.data.parseJson(f.arena.allocator(), content[1].get("text").?.string);
+            try testing.expectEqualStrings("a.txt", receipt.get("files").?.list[0].get("path").?.string);
+        }
+        if (!failing.has_induced_failure) {
+            try testing.expect(is_changed);
+            break;
+        }
+        late += @intFromBool(is_changed);
+    } else return error.TooManyAllocations;
+    // Some of them ran out only after the edit.
+    try testing.expect(late > 0);
 }

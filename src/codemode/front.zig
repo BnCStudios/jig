@@ -568,6 +568,13 @@ test "checks in this process give findings of one shape" {
         \\    .bans = .{.{ .zig_path = "std.posix.close" }},
         \\    .planted = .{.{ .path = "src/a.zig", .text = "const c = @import(\"std\").posix.close;" }},
         \\    .lookalike = .{.{ .path = "src/a.zig", .text = "const c = @import(\"std\").posix.open;" }},
+        \\}, .{
+        \\    .id = "deps.copied",
+        \\    .need = "Widgets",
+        \\    .use = .{.{ .module = "ui", .path = "Widget" }},
+        \\    .bans = .{.{ .vendored_package = "acme_ui" }},
+        \\    .planted = .{.{ .path = "vendor/build.zig.zon", .text = ".{ .name = .acme_ui }" }},
+        \\    .lookalike = .{.{ .path = "vendor/build.zig.zon", .text = ".{ .name = .other }" }},
         \\}} }
         },
     }));
@@ -604,10 +611,17 @@ test "checks in this process give findings of one shape" {
     // What a link leads to is not read, whether it is named or the usual file.
     var outside = testing.tmpDir(.{});
     defer outside.cleanup();
-    try outside.dir.writeFile(testing.io, .{ .sub_path = "a.zon", .data = "planted-outside" });
+    try outside.dir.writeFile(testing.io, .{ .sub_path = "a.zon", .data = ".{ .name = .acme_ui }" });
     const target = try outside.dir.realPathFileAlloc(testing.io, ".", f.arena.allocator());
     f.tmp.dir.symLink(testing.io, target, "dir", .{ .is_directory = true }) catch return error.SkipZigTest;
     const file = try std.fs.path.join(f.arena.allocator(), &.{ target, "a.zon" });
+    const count = "let r = jig.check({ kind: \"placement\" }); len(r.findings.filter(d => d.rule == \"deps.copied\"))";
+    try f.tmp.dir.createDirPath(testing.io, "vendor");
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "vendor/build.zig.zon", .data = ".{ .name = .acme_ui }" });
+    _ = try f.expectDone(.{}, count, "1");
+    try f.tmp.dir.deleteFile(testing.io, "vendor/build.zig.zon");
+    f.tmp.dir.symLink(testing.io, file, "vendor/build.zig.zon", .{}) catch return error.SkipZigTest;
+    _ = try f.expectDone(.{}, count, "0");
     for ([_][]const u8{ "link.zon", "non_zig_allow.zon", "placement.allow.zon" }) |name| {
         f.tmp.dir.symLink(testing.io, file, name, .{}) catch return error.SkipZigTest;
     }

@@ -213,7 +213,8 @@ const Reader = struct {
             self.total_bytes += text.len;
             if (self.total_bytes > MAX_TOTAL_BYTES) return self.explain(number, op.path, error.TooManyFiles);
             const file: plan.File = .{ .path = path, .text = text };
-            if (self.aliasOf(&file, &stat)) |other| {
+            const alias = self.aliasOf(&file, &stat) catch |err| return self.explain(number, path, err);
+            if (alias) |other| {
                 try self.refuse(number, path, try self.arena.print("this is the same file as `{s}`; use one name for it", .{other}));
                 return &.{};
             }
@@ -229,15 +230,32 @@ const Reader = struct {
 
     /// Another name under which the same file was read. On many systems, `a.txt` and
     /// `A.txt` are one, and of two edits the second would undo the first.
-    fn aliasOf(self: *const Reader, file: *const plan.File, stat: *const Io.File.Stat) ?[]const u8 {
+    fn aliasOf(self: *const Reader, file: *const plan.File, stat: *const Io.File.Stat) !?[]const u8 {
         for (self.files.items, self.stats.items) |*other, *known| {
-            // The number is unique on one file system only.
             if (known.inode != stat.inode or !std.mem.eql(u8, other.text, file.text)) continue;
-            // A hard link is a file of its own as soon as one of them is replaced.
-            if (stat.nlink > 1 and !std.ascii.eqlIgnoreCase(other.path, file.path)) continue;
+            // Two hard links are both in their directories, and become files of their
+            // own when they are replaced. So are two file systems with equal numbers.
+            if (try self.isSpelled(other.path) and try self.isSpelled(file.path)) continue;
             return other.path;
         }
         return null;
+    }
+
+    /// Whether the directories have exactly these names, and not only names that
+    /// the file system takes for the same.
+    fn isSpelled(self: *const Reader, path: []const u8) !bool {
+        var start: usize = 0;
+        while (true) {
+            const end = std.mem.findScalarPos(u8, path, start, '/') orelse path.len;
+            var dir = try self.root.openDir(self.io, if (start == 0) "." else path[0 .. start - 1], .{ .iterate = true });
+            defer dir.close(self.io);
+            var entries = dir.iterate();
+            while (try entries.next(self.io)) |entry| {
+                if (std.mem.eql(u8, entry.name, path[start..end])) break;
+            } else return false;
+            if (end == path.len) return true;
+            start = end + 1;
+        }
     }
 
     fn explain(self: *Reader, number: u32, path: []const u8, err: anyerror) (Allocator.Error || Io.Cancelable)![]const u32 {
@@ -382,24 +400,23 @@ test "two names of one file are refused, and two files are not" {
         .{ .kind = .exact, .path = "a.txt", .old = "b=1", .new = "b=2" },
         .{ .kind = .exact, .path = "x.txt", .old = "b=1", .new = "b=2" },
     };
-    // Where case counts, a hard link stands in for the other name.
-    f.tmp.dir.hardLink("A.txt", f.tmp.dir, "a.txt", testing.io, .{}) catch |err| switch (err) {
-        error.PathAlreadyExists => {},
-        else => return error.SkipZigTest,
-    };
-    const refusal = try f.apply(ops[0..2]);
-    try testing.expect(!refusal.ok);
-    try testing.expectEqual(1, refusal.problems[0].op);
-    try testing.expectEqualStrings("this is the same file as `A.txt`; use one name for it", refusal.problems[0].message);
-    try f.expect("A.txt", "a=1\nb=1\n");
+    const is_alias = if (f.tmp.dir.statFile(testing.io, "a.txt", .{})) |_| true else |_| false;
+    if (is_alias) {
+        const refusal = try f.apply(ops[0..2]);
+        try testing.expect(!refusal.ok);
+        try testing.expectEqual(1, refusal.problems[0].op);
+        try testing.expectEqualStrings("this is the same file as `A.txt`; use one name for it", refusal.problems[0].message);
+        try f.expect("A.txt", "a=1\nb=1\n");
+    }
 
-    // Other hard links, and files with the same text, are edited one by one.
-    f.tmp.dir.hardLink("A.txt", f.tmp.dir, "link.txt", testing.io, .{}) catch return error.SkipZigTest;
+    // Hard links, and files with the same text, are edited one by one. Where case
+    // counts, that goes for `a.txt` too.
     var link = ops[1];
-    link.path = "link.txt";
+    if (is_alias) link.path = "link.txt";
+    f.tmp.dir.hardLink("A.txt", f.tmp.dir, link.path, testing.io, .{}) catch return error.SkipZigTest;
     try testing.expect((try f.apply(&.{ ops[0], link, ops[2] })).ok);
     try f.expect("A.txt", "a=2\nb=1\n");
-    try f.expect("link.txt", "a=1\nb=2\n");
+    try f.expect(link.path, "a=1\nb=2\n");
     try f.expect("x.txt", "a=1\nb=2\n");
 }
 
