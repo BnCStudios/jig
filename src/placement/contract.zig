@@ -112,6 +112,10 @@ pub const Member = struct {
     /// The member alone, as in `connect`, or with names before it, as in
     /// `legacy.connect`. A `:` in Luau code counts as the dot.
     name: []const u8,
+    /// Only for `call` in Zig code: the last name of the first argument, such as
+    /// `io` in `address.connect(init.io, .{})`. It tells a method of the standard
+    /// library from others of the same name, which types are not there to do.
+    first_argument: ?[]const u8 = null,
 };
 
 /// A file for the scanner. `path` is relative to the root of the repo.
@@ -306,7 +310,13 @@ fn checkRule(check: *Check, config: *const Config, rule: *const Rule) Writer.Err
             try check.line(id, "extension", extension);
             if (extension.len < 2 or extension[0] != '.') try check.fail(id, "`extension` needs a dot and a name: '{s}'", .{extension});
         },
-        .call, .assign => |member| try check.dotted(id, "name", member.name),
+        .call, .assign => |member| {
+            try check.dotted(id, "name", member.name);
+            const argument = member.first_argument orelse continue;
+            try check.dotted(id, "first_argument", argument);
+            if (std.mem.findScalar(u8, argument, '.') != null) try check.fail(id, "`first_argument` is one name, not '{s}'", .{argument});
+            if (ban != .call or member.language != .zig) try check.fail(id, "`first_argument` is only for calls in Zig code", .{});
+        },
         .vendored_package => |name| if (!isPackageName(name)) try check.fail(id, "`vendored_package` is no name for a package: '{s}'", .{name}),
     };
     for ([_][]const Example{ rule.planted, rule.lookalike }) |examples| for (examples) |example| {
@@ -352,7 +362,7 @@ test "validate accepts the fixture and names every kind of broken entry" {
 
     const good = fixture.rules[0];
     const Broken = struct { Rule, []const u8 };
-    var list: [15]Broken = @splat(.{ good, "" });
+    var list: [18]Broken = @splat(.{ good, "" });
     list[0][0].id = " ";
     list[0][1] = "`id` is empty";
     list[1][0].id = unreadable;
@@ -383,6 +393,12 @@ test "validate accepts the fixture and names every kind of broken entry" {
     list[13][1] = "`name` is not a dotted name";
     list[14][0].bans = &.{.{ .vendored_package = "a b" }};
     list[14][1] = "is no name for a package";
+    list[15][0].bans = &.{.{ .call = .{ .language = .zig, .name = "a", .first_argument = "b.io" } }};
+    list[15][1] = "`first_argument` is one name, not 'b.io'";
+    list[16][0].bans = &.{.{ .call = .{ .language = .luau, .name = "a", .first_argument = "io" } }};
+    list[16][1] = "`first_argument` is only for calls in Zig code";
+    list[17][0].bans = &.{.{ .assign = .{ .language = .zig, .name = "a", .first_argument = "io" } }};
+    list[17][1] = "`first_argument` is only for calls in Zig code";
     for (list) |broken| try expectInvalid(.{ .rules = &.{broken[0]}, .packages = fixture.packages }, broken[1]);
 
     try expectInvalid(.{ .rules = &.{} }, "has no rules");

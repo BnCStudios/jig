@@ -194,6 +194,7 @@ field.
 | `.embedded = .{ .language, .marks }` | another language inside Zig strings, by phrases that give it away |
 | `.extension = ".js"` | files by the end of their name |
 | `.call = .{ .language, .name }` | reads and calls of a member such as `legacy.connect`, in `.zig` or `.luau` code |
+| `.call = .{ .language, .name, .first_argument }` | in Zig only calls such as `address.connect(io, ..)`, for `connect` and `io` |
 | `.assign = .{ .language, .name }` | a value given to a member, such as a callback |
 | `.vendored_package = "my_http"` | a copy of a package below the root of the repo |
 
