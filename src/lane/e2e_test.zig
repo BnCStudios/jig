@@ -614,8 +614,9 @@ test "a commit on no branch is kept although the directory of the worktree is go
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = receipt, .data = try std.mem.replaceOwned(u8, fixture.arena, try fixture.read(receipt), old, new) });
     _ = try fixture.git(fixture.app, &.{ "worktree", "remove", gone });
     try expectExit(125, try fixture.lane(&.{ "remove", "two" }));
-    // A commit that cannot be read is not known to be safe.
-    const object = try fixture.at(try fixture.arena.print("app/.git/objects/{s}/{s}", .{ last[0..2], last[2..] }));
+    // A commit that cannot be read is not known to be safe. Its directory goes,
+    // because the file itself is read-only, which Windows does not rename.
+    const object = try fixture.at(try fixture.arena.print("app/.git/objects/{s}", .{last[0..2]}));
     const aside = try fixture.at("object");
     try Io.Dir.cwd().rename(object, Io.Dir.cwd(), aside, io);
     const unknown = try fixture.lane(&.{ "remove", "two" });
