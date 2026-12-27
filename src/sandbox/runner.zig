@@ -60,8 +60,62 @@ pub const Sandbox = struct {
     /// Existing paths inside the project, bound over it.
     protected_paths: []const []const u8 = &.{},
     status_fd: i32,
+    limit: ?Limit = null,
     zig_args: []const []const u8,
 };
+
+/// What holds all processes of a build together below one amount of memory.
+pub const Limit = struct {
+    systemd_run_path: []const u8,
+    bytes: u64,
+
+    /// Starts `argv` in a control group of its own. `systemd-run --scope`
+    /// replaces itself with the command, which keeps its open files.
+    fn wrap(limit: Limit, arena: Allocator, argv: []const []const u8) error{OutOfMemory}![]const []const u8 {
+        return std.mem.concat(arena, []const u8, &.{ &.{
+            limit.systemd_run_path,
+            "--user",
+            "--scope",
+            "--quiet",
+            "--collect",
+            "-p",
+            try std.fmt.allocPrint(arena, "MemoryMax={d}", .{limit.bytes}),
+            "-p",
+            "MemorySwapMax=0",
+            "--",
+        }, argv });
+    }
+
+    /// systemd accepts the limit even where the user has no memory controller,
+    /// and then nothing enforces it. So a command in such a group reads it back.
+    fn isEnforced(limit: Limit, gpa: Allocator, arena: Allocator, io: Io) !bool {
+        const read_back = "exec cat \"/sys/fs/cgroup$(cut -d: -f3- /proc/self/cgroup)/memory.max\"";
+        const result = try std.process.run(gpa, io, .{
+            .argv = try limit.wrap(arena, &.{ "/bin/sh", "-c", read_back }),
+            .stdout_limit = .limited(MAX_STATUS_BYTES),
+            .stderr_limit = .limited(MAX_STATUS_BYTES),
+        });
+        defer gpa.free(result.stdout);
+        defer gpa.free(result.stderr);
+        if (!result.term.success()) return false;
+        const bytes = std.fmt.parseInt(u64, std.mem.trim(u8, result.stdout, "\n"), 10) catch return false;
+        return bytes == limit.bytes;
+    }
+};
+
+/// Reads an amount of memory such as `6G` or `512M`. Null when it is none.
+pub fn parseMemory(text: []const u8) ?u64 {
+    if (text.len < 2) return null;
+    const unit: u64 = switch (text[text.len - 1]) {
+        'M' => 1024 * 1024,
+        'G' => 1024 * 1024 * 1024,
+        else => return null,
+    };
+    const digits = text[0 .. text.len - 1];
+    for (digits) |digit| if (!std.ascii.isDigit(digit)) return null;
+    const count = std.fmt.parseInt(u32, digits, 10) catch return null;
+    return if (count == 0) null else count * unit;
+}
 
 /// Builds the complete `bwrap` command line. Later mounts shadow earlier
 /// ones, so the order below is significant.
@@ -107,7 +161,7 @@ pub fn buildArgv(arena: Allocator, sandbox: Sandbox) error{ OutOfMemory, TooMany
     });
     try argv.appendSlice(arena, sandbox.zig_args);
     if (argv.items.len > MAX_ARGV) return error.TooManyArguments;
-    return argv.items;
+    return if (sandbox.limit) |limit| limit.wrap(arena, argv.items) else argv.items;
 }
 
 pub const Options = struct {
@@ -121,6 +175,8 @@ pub const Options = struct {
     /// Policy file in use, if any. Protected when inside the project.
     policy_path: ?[]const u8 = null,
     policy: Policy = .default_deny,
+    /// Most memory for the whole build. It needs a systemd user session.
+    max_memory_bytes: ?u64 = null,
     zig_args: []const []const u8 = &.{},
 };
 
@@ -143,6 +199,20 @@ pub fn run(gpa: Allocator, io: Io, log: *Io.Writer, options: Options) error{ Out
 
 fn runInner(gpa: Allocator, arena: Allocator, io: Io, log: *Io.Writer, options: Options, report: *Report) !u8 {
     const started = Io.Timestamp.now(io, .awake);
+    const limit: ?Limit = if (options.max_memory_bytes) |bytes| limit: {
+        const limit: Limit = .{
+            .systemd_run_path = (try findExecutable(arena, io, options.path_env, "systemd-run")) orelse {
+                try log.writeAll("zbox: systemd-run not found in PATH; refusing to build without the memory limit\n");
+                return EXIT_SANDBOX_FAILURE;
+            },
+            .bytes = bytes,
+        };
+        if (!try limit.isEnforced(gpa, arena, io)) {
+            try log.writeAll("zbox: systemd does not enforce a memory limit for this user; refusing to build without it\n");
+            return EXIT_SANDBOX_FAILURE;
+        }
+        break :limit limit;
+    } else null;
     const bwrap_path = (try findExecutable(arena, io, options.path_env, "bwrap")) orelse {
         try log.writeAll("zbox: bwrap not found in PATH; refusing to build without a sandbox\n");
         return EXIT_SANDBOX_FAILURE;
@@ -200,6 +270,7 @@ fn runInner(gpa: Allocator, arena: Allocator, io: Io, log: *Io.Writer, options: 
         .dependency_dirs = dependency_dirs,
         .protected_paths = protected.items,
         .status_fd = pipe[1],
+        .limit = limit,
         .zig_args = options.zig_args,
     });
     try log.flush();
@@ -215,6 +286,11 @@ fn runInner(gpa: Allocator, arena: Allocator, io: Io, log: *Io.Writer, options: 
     const finished = Io.Timestamp.now(io, .awake);
 
     const exit_code = parseExitCode(gpa, status) orelse {
+        // At the limit, systemd ends the whole group, `bwrap` included.
+        if (limit != null and std.mem.find(u8, status, "\"child-pid\"") != null) {
+            try log.writeAll("zbox: the build was killed, most likely at its memory limit\n");
+            return EXIT_SANDBOX_FAILURE;
+        }
         try log.writeAll("zbox: bwrap could not start the sandbox; refusing to build without a sandbox\n");
         return EXIT_SANDBOX_FAILURE;
     };
@@ -749,6 +825,15 @@ test "bwrap argv isolates and orders mounts" {
     try testing.expectEqualStrings("--unshare-none", command[6]);
 }
 
+test "amounts of memory" {
+    try testing.expectEqual(512 * 1024 * 1024, parseMemory("512M"));
+    try testing.expectEqual(6 * 1024 * 1024 * 1024, parseMemory("6G"));
+    try testing.expectEqual(@as(u64, std.math.maxInt(u32)) * 1024 * 1024 * 1024, parseMemory("4294967295G"));
+    for ([_][]const u8{ "", "G", "6", "0G", "+6G", "-6G", "6g", "6 G", "1_0G", "1.5G", "50%", "infinity", "4294967296G" }) |text| {
+        try testing.expectEqual(null, parseMemory(text));
+    }
+}
+
 test "argument count is bounded" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -918,12 +1003,17 @@ const Fixture = struct {
     }
 
     fn runWithCache(fixture: *Fixture, policy: Policy, cache_dir: ?[]const u8) !u8 {
+        return fixture.runWith(policy, cache_dir, null);
+    }
+
+    fn runWith(fixture: *Fixture, policy: Policy, cache_dir: ?[]const u8, max_memory_bytes: ?u64) !u8 {
         const path_env = try std.fmt.allocPrint(fixture.arena.allocator(), "relative:{s}/bin:{s}/zig", .{ fixture.root, fixture.root });
         return runner_run(testing.allocator, testing.io, &fixture.log.writer, .{
             .working_dir = try fixture.join("project"),
             .path_env = path_env,
             .cache_dir = cache_dir,
             .policy = policy,
+            .max_memory_bytes = max_memory_bytes,
         });
     }
 
@@ -989,6 +1079,52 @@ test "build exit codes pass through once the sandbox started" {
         try testing.expectEqual(try std.fmt.parseInt(u8, code, 10), try fixture.run(.default_deny));
         try fixture.expectLog("contained build exited " ++ code);
         try fixture.expectZigNeverRan();
+    }
+}
+
+/// Runs what comes after `--`, as `systemd-run --scope` does. Its group has the
+/// memory limit LIMIT.
+const scope_stub =
+    \\options=
+    \\while [ "$1" != "--" ]; do options="$options $1"; shift; done
+    \\shift
+    \\if [ "$1" = /bin/sh ]; then echo LIMIT; exit; fi
+    \\echo "$options" > "$(dirname "$0")/../scope"
+    \\exec "$@"
+    \\
+;
+
+test "a memory limit holds the whole sandbox, or nothing is built" {
+    const built = "bin/bwrap";
+    const started = "while [ \"$1\" != \"--json-status-fd\" ]; do shift; done\necho '{ \"child-pid\": 1 }' > /proc/self/fd/$2\nkill -9 $$\n";
+    const reporting = comptime blk: {
+        var text: [std.mem.replacementSize(u8, reporting_stub, "CODE", "3")]u8 = undefined;
+        _ = std.mem.replace(u8, reporting_stub, "CODE", "3", &text);
+        break :blk text;
+    };
+    for ([_]struct { ?[]const u8, []const u8, u8, []const u8 }{
+        .{ "67108864", &reporting, 3, "contained build exited 3" },
+        .{ "67108864", started, EXIT_SANDBOX_FAILURE, "killed, most likely at its memory limit" },
+        .{ "67108864", "exit 0\n", EXIT_SANDBOX_FAILURE, "could not start the sandbox" },
+        .{ "max", &reporting, EXIT_SANDBOX_FAILURE, "does not enforce a memory limit" },
+        .{ "67104768", &reporting, EXIT_SANDBOX_FAILURE, "does not enforce a memory limit" },
+        .{ null, &reporting, EXIT_SANDBOX_FAILURE, "systemd-run not found" },
+    }) |case| {
+        const limit, const sandbox, const code, const message = case;
+        var fixture: Fixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        try fixture.script(built, sandbox);
+        if (limit) |text| try fixture.script("bin/systemd-run", try std.mem.replaceOwned(u8, fixture.arena.allocator(), scope_stub, "LIMIT", text));
+        try testing.expectEqual(code, try fixture.runWith(.default_deny, null, 64 * 1024 * 1024));
+        try fixture.expectLog(message);
+        try fixture.expectZigNeverRan();
+        const options = fixture.tmp.dir.readFileAlloc(testing.io, "scope", fixture.arena.allocator(), .limited(4096)) catch |err| switch (err) {
+            error.FileNotFound => "",
+            else => return err,
+        };
+        const starts = std.mem.find(u8, message, "enforce") == null and limit != null;
+        try testing.expectEqualStrings(if (starts) " --user --scope --quiet --collect -p MemoryMax=67108864 -p MemorySwapMax=0\n" else "", options);
     }
 }
 

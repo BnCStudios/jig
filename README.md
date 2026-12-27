@@ -245,12 +245,16 @@ at run time, a member behind an alias, or a copied package without its
 Runs builds inside `bwrap`, with no network and only the project and a private
 cache writable:
 
-- `zbox build [--policy deps.policy.zon] [--cache-dir <dir>] -- <zig build args...>`
+- `zbox build [--policy deps.policy.zon] [--cache-dir <dir>] [--memory <size>] -- <zig build args...>`
 - `zbox audit-deps [--policy deps.policy.zon] <dep-dir...>`
 - `zbox check-policy <deps.policy.zon>`
 
-There is no unsandboxed fallback: without a working `bwrap`, `zbox build` exits
-`125`. Dependencies get no extra permissions unless `deps.policy.zon` lists
+`--memory 6G` holds the whole build, with everything it starts, below that much
+memory and off the swap. It needs `systemd-run` and a systemd user session with the
+memory controller. A build that reaches the limit is killed, and `zbox` exits `125`.
+
+There is no unsandboxed fallback: without a working `bwrap`, or without the limit
+that was asked for, `zbox build` exits `125`. Dependencies get no extra permissions unless `deps.policy.zon` lists
 their exact package hash, as printed by `zbox audit-deps`:
 
     .{
