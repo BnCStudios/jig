@@ -25,6 +25,24 @@ pub fn endsWithName(chain: []const u8, name: []const u8) bool {
     return true;
 }
 
+/// The last name of the first argument in `call`, which starts with the name of
+/// what is called. Null when it is no call, or the argument is not a plain name.
+pub fn firstArgument(call: [:0]const u8) ?[]const u8 {
+    var tokens: std.zig.Tokenizer = .init(call);
+    _ = tokens.next();
+    if (tokens.next().tag != .l_paren) return null;
+    var name: ?[]const u8 = null;
+    while (true) {
+        const token = tokens.next();
+        switch (token.tag) {
+            .identifier => name = call[token.loc.start..token.loc.end],
+            .period => {},
+            .comma, .r_paren => return name,
+            else => return null,
+        }
+    }
+}
+
 pub const Members = struct {
     source: [:0]const u8,
     tokens: std.zig.Tokenizer,
@@ -131,4 +149,23 @@ test "a dotted name needs all of its parts, across lines and after calls" {
     try expectChain("_ = modern.connect(1);", "legacy.connect", false);
     try expectChain("_ = my_legacy.connect(1);", "legacy.connect", false);
     try expectChain("_ = legacy.connectAll(1);", "legacy.connect", false);
+}
+
+test "the first argument of a call is a name, however it is reached" {
+    for ([_]struct { [:0]const u8, ?[]const u8 }{
+        .{ "connect(io, .{})", "io" },
+        .{ "connect(init.io)", "io" },
+        .{ "listen(\n    self.host.io,\n    .{},\n)", "io" },
+        .{ "connect(io.vtable, 1)", "vtable" },
+        .{ "connect()", null },
+        .{ "connect", null },
+        .{ "connect = io", null },
+        .{ "connect(&io)", null },
+        .{ "connect(f(io))", null },
+        .{ "connect(io", null },
+    }) |case| {
+        const call, const expected = case;
+        errdefer std.debug.print("in: {s}\n", .{call});
+        try std.testing.expectEqualDeep(expected, firstArgument(call));
+    }
 }

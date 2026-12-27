@@ -198,7 +198,7 @@ pub const Scanner = struct {
         return false;
     }
 
-    fn addMember(self: *Scanner, language: contract.Language, path: []const u8, text: []const u8, found: members.Member) Error!void {
+    fn addMember(self: *Scanner, language: contract.Language, path: []const u8, text: [:0]const u8, found: members.Member) Error!void {
         for (self.rules) |*rule| for (rule.bans, 0..) |ban, index| {
             const banned, const assigned = switch (ban) {
                 .call => |banned| .{ banned, false },
@@ -206,6 +206,10 @@ pub const Scanner = struct {
                 else => continue,
             };
             if (banned.language != language or assigned != found.assigned or !members.endsWithName(found.chain, banned.name)) continue;
+            if (banned.first_argument) |wanted| {
+                const argument = members.firstArgument(text[found.start..]) orelse continue;
+                if (!std.mem.eql(u8, argument, wanted)) continue;
+            }
             if (self.binds(rule, path)) try self.add(rule, index, path, positionOf(text, found.start), 1, banned.name);
         };
     }
@@ -507,6 +511,30 @@ test "banned members are found in both languages, but not in exempt directories"
         .{ .rule = "store.raw", .line = 1, .subject = "legacy.writeRaw" },
         .{ .rule = "store.raw", .line = 3, .subject = "on_write" },
     });
+}
+
+test "a method is told from others of its name by its first argument" {
+    const rules = [_]contract.Rule{.{
+        .id = "net.open",
+        .need = "A connection",
+        .use = &.{.{ .module = "acme_net", .path = "client.request" }},
+        .bans = &.{.{ .call = .{ .language = .zig, .name = "connect", .first_argument = "io" } }},
+        .planted = &.{},
+        .lookalike = &.{},
+    }};
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var scanner: Scanner = .{ .gpa = testing.allocator, .arena = arena.allocator(), .rules = &rules };
+    try scanner.file("src/a.zig",
+        \\const a = try address.connect(io, .{});
+        \\const b = try policy.address().connect(self.io, .{});
+        \\outline.connect(contour);
+        \\const c = .{ .connect = io };
+        \\const d = "address.connect(io, .{})";
+    );
+    try testing.expectEqual(2, scanner.findings.items.len);
+    try testing.expectEqual(1, scanner.findings.items[0].line);
+    try testing.expectEqual(2, scanner.findings.items[1].line);
 }
 
 test "a language without a banned member is not even read" {

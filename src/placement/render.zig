@@ -78,11 +78,11 @@ fn showsSymbol(config: *const Config, audience: Audience, symbol: contract.Symbo
 }
 
 fn showsBan(config: *const Config, audience: Audience, ban: contract.Ban) bool {
-    return shows(config, audience, &.{switch (ban) {
-        .zig_path, .extension, .vendored_package => |name| name,
-        .embedded => |embedded| embedded.language,
-        .call, .assign => |member| member.name,
-    }});
+    return shows(config, audience, switch (ban) {
+        .zig_path, .extension, .vendored_package => |name| &.{name},
+        .embedded => |embedded| &.{embedded.language},
+        .call, .assign => |member| &.{ member.name, member.first_argument orelse "" },
+    });
 }
 
 fn writeNever(writer: *Writer, config: *const Config, rule: *const contract.Rule, audience: Audience) Writer.Error!void {
@@ -93,7 +93,10 @@ fn writeNever(writer: *Writer, config: *const Config, rule: *const contract.Rule
         first = false;
         switch (ban) {
             .zig_path => |name| try writer.print("`{s}`", .{name}),
-            .call => |member| try writer.print("`{s}`", .{member.name}),
+            .call => |member| if (member.first_argument) |argument|
+                try writer.print("`{s}({s}, ..)`", .{ member.name, argument })
+            else
+                try writer.print("`{s}`", .{member.name}),
             .assign => |member| try writer.print("setting `{s}`", .{member.name}),
             .extension => |name| {
                 const goes_on = next < rule.bans.len and rule.bans[next] == .extension and showsBan(config, audience, rule.bans[next]);
@@ -220,6 +223,7 @@ test "the public block holds nothing private, and the full one does" {
         "| Saved data | `AcmeStore.update`, `acme_vault.update` | `WriteRaw`, setting `OnWrite`, ",
         "| An HTTP client | `acme_net.client.request`, `acme_vault.signedRequest` (with a stored key) | ",
         "a copy of `acme_ui`, a copy of `acme_vault`",
+        ", `raw.open(io, ..)`, ",
         "**Keys:**",
     }) |part| try testing.expect(has(full, part));
 
