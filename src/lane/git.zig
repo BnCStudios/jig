@@ -137,8 +137,15 @@ pub const Git = struct {
             return .{ .passed = false, .stdout = "", .stderr = try self.arena.print("it is in use in {s}", .{user}) };
         }
         const result = try self.run(common_dir, &.{ "update-ref", "--no-deref", "-d", try refOf(self.arena, branch), tip });
+        if (!result.passed) return result;
+        // `git` has no lock for this, so somebody can check it out in between.
+        if (try self.userOf(common_dir, try self.worktrees(common_dir) orelse &.{}, branch, null)) |user| {
+            const restored = try self.createBranch(common_dir, branch, tip);
+            const state = if (restored.passed) "was put back" else "is gone";
+            return .{ .passed = false, .stdout = "", .stderr = try self.arena.print("it was just taken into use in {s}, and {s}", .{ user, state }) };
+        }
         // As `git branch -D` does. Most branches have no section.
-        if (result.passed) _ = try self.run(common_dir, &.{ "config", "--remove-section", try self.arena.print("branch.{s}", .{branch}) });
+        _ = try self.run(common_dir, &.{ "config", "--remove-section", try self.arena.print("branch.{s}", .{branch}) });
         return result;
     }
 
