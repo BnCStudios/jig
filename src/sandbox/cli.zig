@@ -20,9 +20,11 @@ pub const MAX_DEP_DIRS: usize = 256;
 
 const usage =
     \\Usage:
-    \\  zbox build [--policy deps.policy.zon] [--cache-dir <dir>] -- <zig build args...>
+    \\  zbox build [--policy deps.policy.zon] [--cache-dir <dir>] [--memory <size>] -- <zig build args...>
     \\  zbox audit-deps [--policy deps.policy.zon] <dep-dir...>
     \\  zbox check-policy <deps.policy.zon>
+    \\
+    \\<size> is the most memory for the whole build, such as 512M or 6G.
     \\
     \\Exit codes: 0 ok, 1 findings or failed build, 2 usage or policy error,
     \\125 sandbox unavailable (the build is never run without one).
@@ -88,6 +90,7 @@ fn usageError(context: Context, message: []const u8) !u8 {
 fn runBuild(context: Context, args: []const []const u8) !u8 {
     var policy_path: ?[]const u8 = null;
     var cache_dir: ?[]const u8 = null;
+    var memory: ?[]const u8 = null;
     var zig_args: []const []const u8 = &.{};
     var index: usize = 0;
     while (index < args.len) : (index += 1) {
@@ -100,12 +103,18 @@ fn runBuild(context: Context, args: []const []const u8) !u8 {
             &policy_path
         else if (std.mem.eql(u8, arg, "--cache-dir"))
             &cache_dir
+        else if (std.mem.eql(u8, arg, "--memory"))
+            &memory
         else
             return usageError(context, "unexpected argument before '--'");
         index += 1;
         if (index == args.len or args[index].len == 0) return usageError(context, "option needs a value");
         target.* = args[index];
     }
+    const max_memory_bytes = if (memory) |text|
+        runner.parseMemory(text) orelse return usageError(context, "--memory needs a size such as 512M or 6G")
+    else
+        null;
     const loaded = (try loadBuildPolicy(context, policy_path)) orelse return EXIT_USAGE;
     return runner.run(context.gpa, context.io, context.err, .{
         .working_dir = context.working_dir,
@@ -114,6 +123,7 @@ fn runBuild(context: Context, args: []const []const u8) !u8 {
         .cache_dir = cache_dir,
         .policy_path = loaded.path,
         .policy = loaded.policy,
+        .max_memory_bytes = max_memory_bytes,
         .zig_args = zig_args,
     });
 }
@@ -277,6 +287,7 @@ test "usage errors" {
     try cli.expectExit(EXIT_USAGE, &.{ "build", "test" });
     try cli.expectExit(EXIT_USAGE, &.{ "build", "--policy" });
     try cli.expectExit(EXIT_USAGE, &.{ "build", "--policy", "absent.zon", "--" });
+    try cli.expectExit(EXIT_USAGE, &.{ "build", "--memory", "6", "--" });
     try cli.expectExit(EXIT_USAGE, &.{"audit-deps"});
     try cli.expectExit(EXIT_USAGE, &.{"check-policy"});
     try cli.expectExit(EXIT_OK, &.{"--help"});
@@ -289,6 +300,14 @@ test "build without bwrap exits 125" {
     try cli.write("build.zig", "");
     try cli.expectExit(125, &.{ "build", "--", "-l" });
     try cli.expectExit(125, &.{"build"});
+}
+
+test "a memory limit reaches the build" {
+    var cli: TestCli = undefined;
+    cli.init();
+    defer cli.deinit();
+    try cli.expectExit(runner.EXIT_SANDBOX_FAILURE, &.{ "build", "--memory", "6G", "--", "test" });
+    try testing.expect(std.mem.find(u8, cli.err.written(), "without the memory limit") != null);
 }
 
 test "build finds the project policy from subdirectories" {
