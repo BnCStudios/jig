@@ -94,9 +94,9 @@ fn removeWorktree(owner: *const place.Place, layout: *const place.Layout, receip
     const registered: ?*const git.Worktree = for (worktrees orelse &.{}) |*worktree| {
         if (worktree.isAt(layout.work)) break worktree;
     } else null;
-    for (worktrees orelse &.{}) |*worktree| if (worktree != registered and worktree.branch != null and std.mem.eql(u8, worktree.branch.?, branch)) {
-        return owner.fail("{s} is checked out in {s}; choose another branch there first", .{ branch, worktree.path });
-    };
+    if (try vcs.userOf(info.common_dir, worktrees orelse &.{}, branch, layout.work)) |user| {
+        return owner.fail("{s} is in use in {s}; choose another branch there first, or end the rebase or bisection", .{ branch, user });
+    }
     // The worktree can be on a commit that is on no branch. `git` still knows
     // which when the directory is gone, and after that only the receipt does.
     const head = if (registered) |worktree|
@@ -104,7 +104,8 @@ fn removeWorktree(owner: *const place.Place, layout: *const place.Layout, receip
     else if (has_work)
         try vcs.commit(layout.work, "HEAD")
     else
-        try vcs.commit(info.common_dir, info.head_commit orelse "");
+        // Not looked up first: one that cannot be read is not known to be safe.
+        info.head_commit;
     const tip = try vcs.commit(info.common_dir, try git.refOf(owner.arena, branch));
     var commits: std.ArrayList([]const u8) = .empty;
     for ([_]?[]const u8{ tip, head }) |found| if (found) |commit| try commits.append(owner.arena, commit);
@@ -112,6 +113,10 @@ fn removeWorktree(owner: *const place.Place, layout: *const place.Layout, receip
     if (!force) {
         if (unmerged orelse return owner.fail("git cannot tell whether {s} is merged; use --force to remove it anyway", .{branch})) {
             return owner.fail("{s} has commits that no other branch, tag or remote has; merge or push them, or use --force", .{branch});
+        }
+        // `git` cannot check and remove in one step, so this comes last.
+        if (has_work and !isSame(head, try vcs.commit(layout.work, "HEAD"))) {
+            return owner.fail("{s} got another commit just now; remove it again to check that, or use --force", .{layout.name});
         }
     }
 
@@ -123,6 +128,10 @@ fn removeWorktree(owner: *const place.Place, layout: *const place.Layout, receip
     if (!deleted.passed) return owner.fail("git did not delete {s}, which was at {s}; if it has new commits, remove the lane again to check them:\n{s}", .{ branch, commit, deleted.stderr });
     // Until git cleans up, `git branch <name> <commit>` brings it back.
     if (unmerged orelse true) try out.print("deleted {s}, which was at {s}\n", .{ branch, commit });
+}
+
+fn isSame(a: ?[]const u8, b: ?[]const u8) bool {
+    return if (a != null and b != null) std.mem.eql(u8, a.?, b.?) else a == null and b == null;
 }
 
 /// Whether the workspace has more than what was staged.

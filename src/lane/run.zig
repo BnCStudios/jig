@@ -182,6 +182,8 @@ const Lane = struct {
         const arena = self.owner.arena;
         var files: std.ArrayList([]const u8) = .empty;
         for (self.profile.files) |file| {
+            // Before `resolve` takes out what is in front of a `..`.
+            stage.refuseLinks(arena, self.owner.io, self.owner.config_dir, file) catch |err| return self.failStage(file, err);
             const absolute = try path.resolve(arena, &.{ self.owner.config_dir, file });
             // The shorter path keeps its directories.
             const own = if (place.isInside(self.owner.cwd, absolute) and absolute.len > self.owner.cwd.len)
@@ -192,6 +194,14 @@ const Lane = struct {
         }
         try files.appendSlice(arena, self.request.files);
         return files.items;
+    }
+
+    fn failStage(self: *const Lane, source: []const u8, err: anyerror) place.Reported {
+        return switch (err) {
+            error.IsLink => self.owner.fail("{s} is a link, or behind one; only regular files are staged", .{source}),
+            error.NotRegularFile => self.owner.fail("{s} is not a regular file", .{source}),
+            else => self.owner.fail("cannot stage {s}: {t}", .{ source, err }),
+        };
     }
 
     fn keepOut(self: *const Lane, checkout: []const u8) place.Reported!void {
@@ -270,10 +280,8 @@ const Lane = struct {
                 defer work.close(io);
                 const staged = try owner.arena.dupe(stage.Item, items);
                 for (staged) |*item| item.digest = stage.copy(owner.arena, io, owner.cwd, work, item) catch |err| switch (err) {
-                    error.IsLink => return owner.fail("{s} is a link, or behind one; only regular files are staged", .{item.source}),
-                    error.NotRegularFile => return owner.fail("{s} is not a regular file", .{item.source}),
                     error.PathAlreadyExists => return owner.fail("two files would be staged as {s}", .{item.staged}),
-                    else => return owner.fail("cannot stage {s}: {t}", .{ item.source, err }),
+                    else => return self.failStage(item.source, err),
                 };
                 try stage.hideTimes(owner.arena, io, work);
                 try self.saveKey(staged);

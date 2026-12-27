@@ -133,22 +133,28 @@ fn extensionOf(source: []const u8) []const u8 {
     return extension;
 }
 
-/// Copies one file, from below `from` unless its path is absolute, and returns
-/// the digest of it. Fails for anything but a regular file, and for a link
-/// anywhere in the path that was given.
-pub fn copy(arena: Allocator, io: Io, from: []const u8, to: Io.Dir, item: *const Item) ![]const u8 {
-    const cwd = Io.Dir.cwd();
-    const is_absolute = path.isAbsolute(item.source);
-    var parent = path.dirname(item.source);
+/// Fails when a directory on the way to `source` is a link. That is only certain
+/// for a path as it was given: without its `..`, `link/../a` is another file.
+pub fn refuseLinks(arena: Allocator, io: Io, from: []const u8, source: []const u8) !void {
+    const is_absolute = path.isAbsolute(source);
+    var parent = path.dirname(source);
     while (parent) |dir| {
         parent = path.dirname(dir);
         // The root of a file system is no link.
         if (is_absolute and parent == null) break;
         const own = if (is_absolute) dir else try path.join(arena, &.{ from, dir });
-        const stat = try cwd.statFile(io, own, .{ .follow_symlinks = false });
+        const stat = try Io.Dir.cwd().statFile(io, own, .{ .follow_symlinks = false });
         if (stat.kind == .sym_link) return error.IsLink;
     }
-    const source = if (is_absolute) item.source else try path.join(arena, &.{ from, item.source });
+}
+
+/// Copies one file, from below `from` unless its path is absolute, and returns
+/// the digest of it. Fails for anything but a regular file, and for a link
+/// anywhere in the path that was given.
+pub fn copy(arena: Allocator, io: Io, from: []const u8, to: Io.Dir, item: *const Item) ![]const u8 {
+    const cwd = Io.Dir.cwd();
+    try refuseLinks(arena, io, from, item.source);
+    const source = if (path.isAbsolute(item.source)) item.source else try path.join(arena, &.{ from, item.source });
     // Before it is opened, which would wait for the other end of a pipe.
     try expectRegular(try cwd.statFile(io, source, .{ .follow_symlinks = false }));
     const input = try cwd.openFile(io, source, .{ .follow_symlinks = false });
@@ -361,7 +367,7 @@ test "links and directories are not copied" {
     try testing.expectError(error.FileNotFound, copy(arena, io, root, work, &.{ .source = "none", .staged = "a" }));
     tmp.dir.symLink(io, "real/a", "file", .{}) catch return error.SkipZigTest;
     tmp.dir.symLink(io, "real", "dir", .{ .is_directory = true }) catch return error.SkipZigTest;
-    for ([_][]const u8{ "file", "dir/a", "dir" }) |source| {
+    for ([_][]const u8{ "file", "dir/a", "dir", "dir/../real/a" }) |source| {
         try testing.expectError(error.IsLink, copy(arena, io, root, work, &.{ .source = source, .staged = "a" }));
         const absolute = try path.join(arena, &.{ root, source });
         try testing.expectError(error.IsLink, copy(arena, io, root, work, &.{ .source = absolute, .staged = "a" }));

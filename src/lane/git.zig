@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Environ = std.process.Environ;
+const fs_path = std.fs.path;
 
 /// Most output of one command that is read.
 pub const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
@@ -31,8 +32,8 @@ pub const Repo = struct {
     /// The main worktree, from everywhere in the repo. The current one when
     /// there is no main one, as in a submodule.
     pub fn main(self: *const Repo) []const u8 {
-        if (!std.mem.eql(u8, std.fs.path.basename(self.common_dir), ".git")) return self.top;
-        return std.fs.path.dirname(self.common_dir) orelse self.top;
+        if (!std.mem.eql(u8, fs_path.basename(self.common_dir), ".git")) return self.top;
+        return fs_path.dirname(self.common_dir) orelse self.top;
     }
 };
 
@@ -110,6 +111,8 @@ pub const Git = struct {
     /// Null when `git` cannot tell.
     pub fn hasUnmerged(self: *const Git, common_dir: []const u8, commits: []const []const u8, branch: []const u8) !?bool {
         if (commits.len == 0) return false;
+        // They can come from a file, and must not be taken for options.
+        for (commits) |hash| for (hash) |c| if (!std.ascii.isHex(c)) return null;
         var args: std.ArrayList([]const u8) = .empty;
         try args.appendSlice(self.arena, &.{ "rev-list", "--max-count=1" });
         try args.appendSlice(self.arena, commits);
@@ -126,8 +129,13 @@ pub const Git = struct {
     }
 
     /// Deletes `branch`, and fails when it is not at `tip`, so that no commit is
-    /// lost that the caller does not know about.
+    /// lost that the caller does not know about. Fails as well when a worktree
+    /// uses it, which `update-ref` does not look at.
     pub fn deleteBranch(self: *const Git, common_dir: []const u8, branch: []const u8, tip: []const u8) !Result {
+        const all = try self.worktrees(common_dir) orelse return .{ .passed = false, .stdout = "", .stderr = "git cannot tell whether a worktree uses it" };
+        if (try self.userOf(common_dir, all, branch, null)) |user| {
+            return .{ .passed = false, .stdout = "", .stderr = try self.arena.print("it is in use in {s}", .{user}) };
+        }
         const result = try self.run(common_dir, &.{ "update-ref", "--no-deref", "-d", try refOf(self.arena, branch), tip });
         // As `git branch -D` does. Most branches have no section.
         if (result.passed) _ = try self.run(common_dir, &.{ "config", "--remove-section", try self.arena.print("branch.{s}", .{branch}) });
@@ -137,8 +145,61 @@ pub const Git = struct {
     /// All worktrees that `git` has on record, also those whose directory is
     /// gone. Null when `git` cannot tell.
     pub fn worktrees(self: *const Git, common_dir: []const u8) !?[]const Worktree {
+        // Only this way, a line end in a path is not the end of it.
+        const exact = try self.run(common_dir, &.{ "worktree", "list", "--porcelain", "-z" });
+        if (exact.passed) return try parseWorktrees(self.arena, exact.stdout, 0);
+        // Before Git 2.36.
         const result = try self.run(common_dir, &.{ "worktree", "list", "--porcelain" });
-        return if (result.passed) try parseWorktrees(self.arena, result.stdout) else null;
+        return if (result.passed) try parseWorktrees(self.arena, result.stdout, '\n') else null;
+    }
+
+    /// Where `branch` is in use, other than in the worktree at `except`: it is
+    /// checked out there, or a rebase or bisection will go back to it. For `git
+    /// worktree list`, that one is on no branch.
+    pub fn userOf(self: *const Git, common_dir: []const u8, all: []const Worktree, branch: []const u8, except: ?[]const u8) !?[]const u8 {
+        for (all) |*worktree| {
+            if (except != null and worktree.isAt(except.?)) continue;
+            if (worktree.branch) |other| if (std.mem.eql(u8, other, branch)) return worktree.path;
+        }
+        if (try self.isPausedOn(common_dir, branch)) return common_dir;
+        const parent = try fs_path.join(self.arena, &.{ common_dir, "worktrees" });
+        var dir = Io.Dir.cwd().openDir(self.io, parent, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        };
+        defer dir.close(self.io);
+        var entries = dir.iterate();
+        while (try entries.next(self.io)) |entry| {
+            if (entry.kind != .directory) continue;
+            const git_dir = try fs_path.join(self.arena, &.{ parent, entry.name });
+            if (!try self.isPausedOn(git_dir, branch)) continue;
+            // Names the `.git` file of the worktree, from here if it is relative.
+            const link = try self.readState(git_dir, "gitdir") orelse return git_dir;
+            const file = try fs_path.resolve(self.arena, &.{ git_dir, std.mem.trimEnd(u8, link, "\r\n") });
+            const worktree: Worktree = .{ .path = fs_path.dirname(file) orelse return git_dir };
+            if (except == null or !worktree.isAt(except.?)) return worktree.path;
+        }
+        return null;
+    }
+
+    /// Whether what was begun in the worktree of `git_dir` ends on `branch`, or
+    /// moves it.
+    fn isPausedOn(self: *const Git, git_dir: []const u8, branch: []const u8) !bool {
+        const ref = try refOf(self.arena, branch);
+        for ([_][]const u8{ "rebase-merge/head-name", "rebase-merge/update-refs", "rebase-apply/head-name", "BISECT_START" }) |name| {
+            var lines = std.mem.tokenizeAny(u8, try self.readState(git_dir, name) orelse continue, "\r\n");
+            // A bisection leaves out the prefix.
+            while (lines.next()) |line| if (std.mem.eql(u8, line, ref) or std.mem.eql(u8, line, branch)) return true;
+        }
+        return false;
+    }
+
+    fn readState(self: *const Git, git_dir: []const u8, name: []const u8) !?[]const u8 {
+        const file = try fs_path.join(self.arena, &.{ git_dir, name });
+        return Io.Dir.cwd().readFileAlloc(self.io, file, self.arena, .limited(MAX_OUTPUT_BYTES)) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => err,
+        };
     }
 };
 
@@ -155,14 +216,14 @@ pub const Worktree = struct {
         if (builtin.os.tag != .windows) return std.mem.eql(u8, self.path, path);
         if (self.path.len != path.len) return false;
         return for (self.path, path) |a, b| {
-            if (std.ascii.toLower(a) != std.ascii.toLower(b) and !(std.fs.path.isSep(a) and std.fs.path.isSep(b))) break false;
+            if (std.ascii.toLower(a) != std.ascii.toLower(b) and !(fs_path.isSep(a) and fs_path.isSep(b))) break false;
         } else true;
     }
 };
 
-fn parseWorktrees(arena: Allocator, text: []const u8) Allocator.Error![]const Worktree {
+fn parseWorktrees(arena: Allocator, text: []const u8, line_end: u8) Allocator.Error![]const Worktree {
     var all: std.ArrayList(Worktree) = .empty;
-    var lines = std.mem.tokenizeScalar(u8, text, '\n');
+    var lines = std.mem.tokenizeScalar(u8, text, line_end);
     while (lines.next()) |line| {
         if (std.mem.cutPrefix(u8, line, "worktree ")) |path| try all.append(arena, .{ .path = path });
         if (all.items.len == 0) continue;
@@ -194,7 +255,7 @@ test "worktrees are read with their branch, or their detached commit" {
     const found = try parseWorktrees(arena_state.allocator(), "worktree /r/my app\nHEAD 12ab\nbranch refs/heads/main\n\n" ++
         "worktree /w/gone\nHEAD 34cd\ndetached\nprunable gitdir file points to non-existent location\n\n" ++
         "worktree /w/new\nHEAD " ++ zeros ++ "\nbranch refs/heads/lane/new\n\n" ++
-        "worktree /w/broken\nHEAD " ++ zeros ++ "\ndetached\n\nworktree /r/bare\nbare");
+        "worktree /w/broken\nHEAD " ++ zeros ++ "\ndetached\n\nworktree /r/bare\nbare", '\n');
     try testing.expectEqualDeep(&[_]Worktree{
         .{ .path = "/r/my app", .head = "12ab", .branch = "main" },
         .{ .path = "/w/gone", .head = "34cd" },
@@ -202,6 +263,11 @@ test "worktrees are read with their branch, or their detached commit" {
         .{ .path = "/w/broken", .head = zeros },
         .{ .path = "/r/bare" },
     }, found);
+    const exact = try parseWorktrees(arena_state.allocator(), "worktree /w/two\nlines\x00HEAD 12ab\x00branch refs/heads/a\x00\x00worktree /w/b\x00HEAD 34cd\x00detached\x00\x00", 0);
+    try testing.expectEqualDeep(&[_]Worktree{
+        .{ .path = "/w/two\nlines", .head = "12ab", .branch = "a" },
+        .{ .path = "/w/b", .head = "34cd" },
+    }, exact);
     try testing.expect(found[1].isAt("/w/gone") and !found[1].isAt("/w/gon"));
     try testing.expectEqual(builtin.os.tag == .windows, found[1].isAt("\\W\\gone"));
 }

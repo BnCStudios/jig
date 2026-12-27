@@ -495,6 +495,26 @@ test "links are not staged, and nothing is left of the lane" {
         try testing.expect(!try fixture.exists(".jig-lanes/app/.keys/one.json"));
     }
     try expectExit(0, try fixture.run("one", &.{ "--stage", try fixture.at("app/src/a.zig") }, &.{"files"}));
+
+    // Behind the link, `..` is the directory of another `input.txt`.
+    try fixture.write("other/input.txt", "other");
+    try fixture.write("other/sub/file.txt", "");
+    try fixture.write("app/input.txt", "own");
+    try fixture.write("app/plain/file.txt", "");
+    Io.Dir.cwd().symLink(io, try fixture.at("other/sub"), try fixture.at("app/away"), .{ .is_directory = true }) catch return error.SkipZigTest;
+    try fixture.profiles(
+        \\.{ .name = "link", .mode = .staged_files, .files = .{"away/../input.txt"} },
+        \\.{ .name = "plain", .mode = .staged_files, .files = .{"plain/../input.txt"} },
+    );
+    for ([_][]const []const u8{ &.{ "--profile", "link" }, &.{ "--stage", "away/../input.txt" } }) |options| {
+        const result = try fixture.run("two", options, &.{"files"});
+        try expectExit(125, result);
+        try expectIn(result.stderr, "away/../input.txt is a link, or behind one");
+        try testing.expect(!try fixture.exists(".jig-lanes/app/two"));
+    }
+    const plain = try fixture.run("two", &.{ "--profile", "plain" }, &.{"files"});
+    try expectExit(0, plain);
+    try testing.expectEqualStrings("own", try valueOf(plain.stdout, "input.txt"));
 }
 
 test "a lane with work in it is only removed by force" {
@@ -594,6 +614,15 @@ test "a commit on no branch is kept although the directory of the worktree is go
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = receipt, .data = try std.mem.replaceOwned(u8, fixture.arena, try fixture.read(receipt), old, new) });
     _ = try fixture.git(fixture.app, &.{ "worktree", "remove", gone });
     try expectExit(125, try fixture.lane(&.{ "remove", "two" }));
+    // A commit that cannot be read is not known to be safe.
+    const object = try fixture.at(try fixture.arena.print("app/.git/objects/{s}/{s}", .{ last[0..2], last[2..] }));
+    const aside = try fixture.at("object");
+    try Io.Dir.cwd().rename(object, Io.Dir.cwd(), aside, io);
+    const unknown = try fixture.lane(&.{ "remove", "two" });
+    try expectExit(125, unknown);
+    try expectIn(unknown.stderr, "git cannot tell whether");
+    try testing.expect(try fixture.exists(".jig-lanes/app/two/receipt.json"));
+    try Io.Dir.cwd().rename(aside, Io.Dir.cwd(), object, io);
     try expectExit(0, try fixture.lane(&.{ "remove", "two", "--force" }));
 }
 
@@ -621,6 +650,21 @@ test "a lane that could not be made only takes its own branch with it" {
     try testing.expect(!try fixture.exists("app/.git/refs/heads/lane/two"));
     try testing.expect(!try fixture.exists(".jig-lanes/app/two"));
     try expectIn(try fixture.git(fixture.app, &.{ "worktree", "list", "--porcelain" }), "/two/work");
+}
+
+test "a lane that could not be made leaves its branch to a worktree that uses it" {
+    const fixture: *Fixture = try .init();
+    defer fixture.deinit();
+    const base = try fixture.git(fixture.app, &.{ "rev-parse", "HEAD" });
+    // As if it was checked out right after the lane made it: until then, there is
+    // no such branch, and then `git` refuses a second worktree for it.
+    _ = try fixture.git(fixture.app, &.{ "symbolic-ref", "HEAD", "refs/heads/lane/one" });
+    const failed = try fixture.run("one", &.{ "--base", "main" }, &.{"cwd"});
+    try expectExit(125, failed);
+    try expectIn(failed.stderr, "could not add the worktree");
+    try expectIn(failed.stderr, "the branch lane/one is left behind:\nit is in use in");
+    try testing.expectEqualStrings(base, try fixture.git(fixture.app, &.{ "rev-parse", "HEAD" }));
+    try testing.expect(!try fixture.exists(".jig-lanes/app/one"));
 }
 
 test "a branch is made and deleted only as the caller knows it" {
@@ -654,8 +698,57 @@ test "a branch that is checked out somewhere else is not deleted" {
     _ = try fixture.git(fixture.app, &.{ "checkout", "-q", "lane/one" });
     const refused = try fixture.lane(&.{ "remove", "one", "--force" });
     try expectExit(125, refused);
-    try expectIn(refused.stderr, "lane/one is checked out in");
+    try expectIn(refused.stderr, "lane/one is in use in");
     try testing.expect(try fixture.exists(".jig-lanes/app/one/work/src/a.zig"));
+}
+
+test "a branch that is rebased or bisected somewhere else is not deleted" {
+    const fixture: *Fixture = try .init();
+    defer fixture.deinit();
+    const work = try path.join(fixture.arena, &.{ fixture.lanes, "one", "work" });
+    try expectExit(0, try fixture.run("one", &.{}, &.{ "write", "src/a.zig", "const a = 2;\n" }));
+    try fixture.commit(work, "in the lane");
+    const tip = try fixture.git(work, &.{ "rev-parse", "HEAD" });
+    _ = try fixture.git(work, &.{ "checkout", "-q", "--detach" });
+    try fixture.write("app/src/a.zig", "const a = 3;\n");
+    try fixture.commit(fixture.app, "conflict");
+    const linked = try fixture.at("linked");
+    _ = try fixture.git(fixture.app, &.{ "worktree", "add", "-q", "--detach", linked });
+    for ([_][]const u8{ fixture.app, linked }) |dir| {
+        _ = try fixture.git(dir, &.{ "checkout", "-q", "lane/one" });
+        const rebase = try fixture.runIn(dir, &.{ "git", "-c", "user.name=t", "-c", "user.email=t@localhost", "-c", "commit.gpgsign=false", "rebase", "main" });
+        try testing.expect(!rebase.term.success());
+        try expectKept(fixture, tip);
+        _ = try fixture.git(dir, &.{ "rebase", "--abort" });
+        _ = try fixture.git(dir, &.{ "bisect", "start", "lane/one", "lane/one~1" });
+        _ = try fixture.git(dir, &.{ "checkout", "-q", "--detach" });
+        try expectKept(fixture, tip);
+        _ = try fixture.git(dir, &.{ "bisect", "reset", "main~1" });
+    }
+    // In its own worktree, that is no reason to keep it.
+    _ = try fixture.git(work, &.{ "checkout", "-q", "lane/one" });
+    try testing.expect(!(try fixture.runIn(work, &.{ "git", "-c", "user.name=t", "-c", "user.email=t@localhost", "rebase", "main" })).term.success());
+    try expectExit(0, try fixture.lane(&.{ "remove", "one", "--force" }));
+    try testing.expectEqualStrings("", try fixture.git(fixture.app, &.{ "branch", "--list", "lane/*" }));
+}
+
+fn expectKept(fixture: *Fixture, tip: []const u8) !void {
+    const refused = try fixture.lane(&.{ "remove", "one", "--force" });
+    try expectExit(125, refused);
+    try expectIn(refused.stderr, "lane/one is in use in");
+    try testing.expectEqualStrings(tip, try fixture.git(fixture.app, &.{ "rev-parse", "refs/heads/lane/one" }));
+    try testing.expect(try fixture.exists(".jig-lanes/app/one/work/src/a.zig"));
+}
+
+test "a lane is removed from a root with a line end in its name" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const fixture: *Fixture = try .init();
+    defer fixture.deinit();
+    const root = try fixture.at("two\nlines");
+    try expectExit(0, try fixture.run("one", &.{ "--root", root }, &.{"cwd"}));
+    try expectExit(0, try fixture.lane(&.{ "remove", "one", "--root", root }));
+    try testing.expect(!try fixture.exists("two\nlines/one"));
+    try testing.expectEqualStrings("", try fixture.git(fixture.app, &.{ "branch", "--list", "lane/*" }));
 }
 
 test "a staged file that was changed is only removed by force, whatever its time" {
