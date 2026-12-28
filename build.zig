@@ -58,6 +58,65 @@ fn addNonZigStep(b: *std.Build, cli: *std.Build.Step.Compile, options: NonZigOpt
     return run;
 }
 
+const repo_check_cli_name = "repo-check";
+
+pub const RepoCheckOptions = struct {
+    step_name: []const u8 = "repo-check",
+    /// Ask for `LICENSE`, `SECURITY.md`, `.gitattributes` and hooks.
+    oss: bool = true,
+    /// Allow `docs/` and `.ouroboros/`.
+    allow_docs: bool = false,
+    /// Allow en and em dashes.
+    allow_dashes: bool = false,
+    /// Null takes the default of the program.
+    max_readme_bytes: ?usize = null,
+    max_agents_bytes: ?usize = null,
+    skip_zig: bool = false,
+    /// Also run `zig fmt --check`, with the compiler of this build.
+    check_zig_fmt: bool = false,
+    /// Path of a file with terms that no text file may contain, from the build
+    /// root or absolute. The step fails when it is missing or has no terms.
+    denylist: ?[]const u8 = null,
+    /// Never print a term of `denylist`, nor a line that has one.
+    value_blind: bool = true,
+};
+
+/// Adds a `repo-check` step to a project that depends on jig. It checks the files
+/// that git tracks by rules that hold for any language.
+/// `jig` is `b.dependency("jig", .{})`.
+pub fn addRepoCheck(b: *std.Build, jig: *std.Build.Dependency, options: RepoCheckOptions) *std.Build.Step.Run {
+    return addRepoCheckStep(b, jig.artifact(repo_check_cli_name), options);
+}
+
+fn addRepoCheckStep(b: *std.Build, cli: *std.Build.Step.Compile, options: RepoCheckOptions) *std.Build.Step.Run {
+    const run = b.addRunArtifact(cli);
+    run.setCwd(b.path("."));
+    // It reads the whole repo, which the build system does not track.
+    run.has_side_effects = true;
+    if (!options.oss) run.addArg("--no-oss");
+    if (options.allow_docs) run.addArg("--allow-docs");
+    if (options.allow_dashes) run.addArg("--allow-dashes");
+    if (options.max_readme_bytes) |max| run.addArgs(&.{ "--max-readme-bytes", b.fmt("{d}", .{max}) });
+    if (options.max_agents_bytes) |max| run.addArgs(&.{ "--max-agents-bytes", b.fmt("{d}", .{max}) });
+    if (options.skip_zig) run.addArg("--skip-zig");
+    if (options.check_zig_fmt) run.addArgs(&.{ "--check-zig-fmt", "--zig", b.graph.zig_exe });
+    if (options.denylist) |path| {
+        run.addArgs(&.{ "--denylist", path });
+        if (options.value_blind) run.addArg("--value-blind");
+    }
+    b.step(options.step_name, "Check the tracked files by rules for any language").dependOn(&run.step);
+    return run;
+}
+
+/// Tells `audit-map` what this build installs, and which steps it has.
+fn addMapArgs(b: *std.Build, run: *std.Build.Step.Run) void {
+    for (b.getInstallStep().dependencies.items) |step| {
+        const install = step.cast(std.Build.Step.InstallArtifact) orelse continue;
+        run.addArgs(&.{ "--cli", install.artifact.name });
+    }
+    for (b.top_level_steps.values()) |top| run.addArgs(&.{ "--step", top.step.name, top.description });
+}
+
 pub const LeakControlOptions = gate_steps.LeakOptions;
 
 /// Adds a `leak-control` step to a project that depends on jig. It compiles
@@ -128,6 +187,8 @@ pub fn build(b: *std.Build) void {
         "--exempt", "src/gate/fixtures",
         "--exempt", "src/non_zig/cli.zig",
         "--exempt", "src/non_zig/repo.zig",
+        "--exempt", "src/repo_check/cli.zig",
+        "--exempt", "src/repo_check/repo.zig",
         "--exempt", "src/placement/cli.zig",
         "--exempt", "src/placement/repo.zig",
         "--exempt", "src/affected_tests_cli.zig",
@@ -211,6 +272,62 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(non_zig);
     const run_non_zig = addNonZigStep(b, non_zig, .{});
+
+    // Runs on the build host, and reads every tracked file, so it is always optimized.
+    const repo_check = b.addExecutable(.{
+        .name = repo_check_cli_name,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/repo_check/cli.zig"),
+            .target = b.graph.host,
+            .optimize = .safe,
+        }),
+    });
+    b.installArtifact(repo_check);
+    // The README is the only manual, so it is longer than the default allows.
+    const run_repo_check = addRepoCheckStep(b, repo_check, .{ .max_readme_bytes = 48 * 1024 });
+
+    // These run the built `repo-check` in git repos made for it.
+    const repo_check_paths = b.addOptions();
+    repo_check_paths.addOptionPath("repo_check", repo_check.getEmittedBin());
+    repo_check_paths.addOption([]const u8, "zig", b.graph.zig_exe);
+    const repo_check_e2e_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/repo_check/e2e_test.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
+    });
+    repo_check_e2e_tests.root_module.addOptions("paths", repo_check_paths);
+    repo_check_e2e_tests.root_module.addAnonymousImport("repo_check", .{ .root_source_file = b.path("src/repo_check/root.zig") });
+    const run_repo_check_e2e_tests = b.addRunArtifact(repo_check_e2e_tests);
+    run_repo_check_e2e_tests.setCwd(b.path("."));
+
+    const audit_tool = b.addExecutable(.{
+        .name = "audit-tool",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/audit.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
+    });
+    const run_audit_map = b.addRunArtifact(audit_tool);
+    run_audit_map.addArg("map");
+    run_audit_map.setCwd(b.path("."));
+    run_audit_map.has_side_effects = true;
+    b.step("audit-map", "Print the public modules, programs and build steps of jig").dependOn(&run_audit_map.step);
+    // Once all steps are there, however this function returns.
+    defer addMapArgs(b, run_audit_map);
+
+    const run_audit_boundaries = b.addRunArtifact(audit_tool);
+    run_audit_boundaries.addArg("boundaries");
+    run_audit_boundaries.setCwd(b.path("."));
+    run_audit_boundaries.has_side_effects = true;
+    b.step("audit-boundaries", "Check that the repo has what it needs, and no tool state").dependOn(&run_audit_boundaries.step);
+
+    const repo_check_test_step = b.step("test-repo-check", "Run only the tests of `repo-check` and of the audit steps");
+    repo_check_test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = repo_check.root_module })).step);
+    repo_check_test_step.dependOn(&run_repo_check_e2e_tests.step);
+    repo_check_test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = audit_tool.root_module })).step);
 
     // Runs on the build host, and hashes every source file, so it is always
     // optimized.
@@ -459,6 +576,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(govern_test_step);
     test_step.dependOn(codemode_test_step);
     test_step.dependOn(gate_test_step);
+    test_step.dependOn(repo_check_test_step);
 
     // The example is a package of its own, as a project with a contract would be.
     const prove_placement = std.Build.Step.Run.create(b, "prove the example contract");
@@ -547,6 +665,7 @@ pub fn build(b: *std.Build) void {
     portable_test_step.dependOn(&run_portable_tests.step);
     portable_test_step.dependOn(codemode_test_step);
     portable_test_step.dependOn(gate_test_step);
+    portable_test_step.dependOn(repo_check_test_step);
 
     // A package of its own, which uses jig the way a dependent project does.
     const consumer_smoke = std.Build.Step.Run.create(b, "build the example consumer");
@@ -560,6 +679,8 @@ pub fn build(b: *std.Build) void {
     const audit_step = b.step("audit", "Run every check of jig that this platform supports");
     audit_step.dependOn(check_static_step);
     audit_step.dependOn(&run_non_zig.step);
+    audit_step.dependOn(&run_repo_check.step);
+    audit_step.dependOn(&run_audit_boundaries.step);
     audit_step.dependOn(prove_hints_step);
     audit_step.dependOn(&leak_control.step);
     audit_step.dependOn(prove_placement_step);
