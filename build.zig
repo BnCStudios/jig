@@ -1,5 +1,6 @@
 const std = @import("std");
 const affected_tests = @import("src/affected_tests.zig");
+const gate_steps = @import("src/gate/steps.zig");
 
 const affected_tests_cli_name = "affected-tests";
 
@@ -57,6 +58,24 @@ fn addNonZigStep(b: *std.Build, cli: *std.Build.Step.Compile, options: NonZigOpt
     return run;
 }
 
+pub const LeakControlOptions = gate_steps.LeakOptions;
+
+/// Adds a `leak-control` step to a project that depends on jig. It compiles
+/// fixtures that must fail, and checks that each fails with the expected error.
+/// `jig` is `b.dependency("jig", .{})`.
+pub fn addLeakControl(b: *std.Build, jig: *std.Build.Dependency, options: LeakControlOptions) *std.Build.Step.Run {
+    return gate_steps.addLeakControl(b, jig.artifact(gate_steps.cli_name), options);
+}
+
+pub const ReproCheckOptions = gate_steps.ReproOptions;
+
+/// Adds a `repro-check` step to a project that depends on jig. It builds the
+/// project twice from nothing, compares every output, and writes a receipt.
+/// `jig` is `b.dependency("jig", .{})`.
+pub fn addReproCheck(b: *std.Build, jig: *std.Build.Dependency, options: ReproCheckOptions) *std.Build.Step.Run {
+    return gate_steps.addReproCheck(b, jig.artifact(gate_steps.cli_name), options);
+}
+
 /// Re-exported so dependents can call `@import("jig").fast_check` from
 /// their own build script.
 pub const fast_check = @import("src/fast_check.zig");
@@ -102,6 +121,11 @@ pub fn build(b: *std.Build) void {
     // CLI entry points and OS-boundary wrappers legitimately perform direct I/O.
     run_static_check.addArgs(&.{
         "--exempt", "src/static_check_cli.zig",
+        "--exempt", "src/gate/cli.zig",
+        "--exempt", "src/gate/run.zig",
+        "--exempt", "src/gate/rebuild.zig",
+        // They reach for what a pure module must not have, and never run.
+        "--exempt", "src/gate/fixtures",
         "--exempt", "src/non_zig/cli.zig",
         "--exempt", "src/non_zig/repo.zig",
         "--exempt", "src/placement/cli.zig",
@@ -199,6 +223,51 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(cli);
+
+    // Runs on the build host, and hashes the compiler and all outputs, so it is
+    // always optimized.
+    const gate_module = b.createModule(.{
+        .root_source_file = b.path("src/gate/cli.zig"),
+        .target = b.graph.host,
+        .optimize = .safe,
+    });
+    gate_module.addAnonymousImport("compiler", .{ .root_source_file = b.path("src/test_loop/compiler.zig") });
+    const gate = b.addExecutable(.{ .name = gate_steps.cli_name, .root_module = gate_module });
+    b.installArtifact(gate);
+
+    const gate_fixtures = "src/gate/fixtures/";
+    const leak_control = gate_steps.addLeakControl(b, gate, .{ .boundaries = &.{.{
+        .name = "pure",
+        .control = b.path(gate_fixtures ++ "control.zig"),
+        .cases = &.{
+            .{ .name = "file-system", .path = b.path(gate_fixtures ++ "file_system.zig"), .expect = "has no member named 'AT'" },
+            .{ .name = "network", .path = b.path(gate_fixtures ++ "network.zig"), .expect = "has no member named 'getrandom'" },
+            .{ .name = "socket", .path = b.path(gate_fixtures ++ "socket.zig"), .expect = "has no member named 'socket'" },
+            .{ .name = "system-call", .path = b.path(gate_fixtures ++ "system_call.zig"), .expect = "has no member named 'syscall0'" },
+            .{ .name = "environment", .path = b.path(gate_fixtures ++ "environment.zig"), .expect = "no field or member function named 'view'" },
+            .{ .name = "withheld-import", .path = b.path(gate_fixtures ++ "withheld_import.zig"), .expect = "no module named 'host' available within module" },
+        },
+    }} });
+
+    // These run the built `gate` around the compiler of this build.
+    const gate_paths = b.addOptions();
+    gate_paths.addOptionPath("gate", gate.getEmittedBin());
+    gate_paths.addOption([]const u8, "zig", b.graph.zig_exe);
+    const gate_e2e_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/gate/e2e_test.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
+    });
+    gate_e2e_tests.root_module.addOptions("paths", gate_paths);
+    const run_gate_e2e_tests = b.addRunArtifact(gate_e2e_tests);
+    run_gate_e2e_tests.setCwd(b.path("."));
+    const gate_cli_tests = b.addTest(.{ .root_module = gate_module });
+    const gate_test_step = b.step("test-gate", "Run only the tests of `gate`, with real compiles");
+    gate_test_step.dependOn(&b.addRunArtifact(gate_cli_tests).step);
+    gate_test_step.dependOn(&run_gate_e2e_tests.step);
+    gate_test_step.dependOn(&leak_control.step);
 
     const zloop = b.addExecutable(.{
         .name = "zloop",
@@ -389,6 +458,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(lane_test_step);
     test_step.dependOn(govern_test_step);
     test_step.dependOn(codemode_test_step);
+    test_step.dependOn(gate_test_step);
 
     // The example is a package of its own, as a project with a contract would be.
     const prove_placement = std.Build.Step.Run.create(b, "prove the example contract");
@@ -474,6 +544,7 @@ pub fn build(b: *std.Build) void {
     portable_test_step.dependOn(govern_test_step);
     portable_test_step.dependOn(&run_portable_tests.step);
     portable_test_step.dependOn(codemode_test_step);
+    portable_test_step.dependOn(gate_test_step);
 
     // A package of its own, which uses jig the way a dependent project does.
     const consumer_smoke = std.Build.Step.Run.create(b, "build the example consumer");
@@ -488,6 +559,7 @@ pub fn build(b: *std.Build) void {
     audit_step.dependOn(check_static_step);
     audit_step.dependOn(&run_non_zig.step);
     audit_step.dependOn(prove_hints_step);
+    audit_step.dependOn(&leak_control.step);
     audit_step.dependOn(prove_placement_step);
     audit_step.dependOn(consumer_smoke_step);
     if (os == .linux) {

@@ -38,6 +38,10 @@ pub const codemode = @import("codemode/root.zig");
 /// Runs the real `zig`, and says next to its errors what to write instead.
 pub const wrap = @import("wrap/root.zig");
 
+/// Proves with the compiler that a module cannot reach something, and that a build
+/// gives the same bytes twice.
+pub const gate = @import("gate/root.zig");
+
 /// Runs a command in a workspace of its own, and leaves a receipt.
 pub const lane = @import("lane/root.zig");
 
@@ -58,6 +62,7 @@ test {
     _ = placement;
     _ = sandbox;
     _ = wrap;
+    _ = gate;
     _ = lane;
     _ = govern;
     _ = non_zig;

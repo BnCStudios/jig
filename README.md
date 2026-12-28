@@ -16,6 +16,7 @@ fetched by the first build that needs it.
 | `jig lane` | runs a command in a workspace of its own, and leaves a receipt |
 | `jig govern` | lets builds on one host wait until there are jobs and memory for them |
 | `non-zig` | fails for files of other languages that the repo does not list with a reason |
+| `gate` | proves that a module cannot reach something, and that a build gives the same bytes twice |
 | `jig exec`, `jig mcp` | runs one script that searches, edits and checks a repo |
 
 A tool never reports a pass that it cannot vouch for. When in doubt it runs the
@@ -45,7 +46,7 @@ All tools need Zig `0.17.1` or newer.
 
 | Tool | Linux | macOS | Windows |
 |---|---|---|---|
-| `affected-tests`, `static-check`, `placement`, `non-zig`, `jig` | yes | yes | yes |
+| `affected-tests`, `static-check`, `placement`, `non-zig`, `gate`, `jig` | yes | yes | yes |
 | `ztest` | yes | yes | no |
 | `zloop` | yes | without resident checks | no |
 | `zbox build` | needs `bwrap` | no, exits `125` | no |
@@ -509,6 +510,60 @@ _ = jig.addNonZigCheck(b, b.dependency("jig", .{}), .{ .excluded = &.{"vendor"} 
 
 As a library it is `jig.non_zig.check.check` for lists of paths, and
 `jig.non_zig.repo.checkRepo` for a directory.
+
+## gate
+
+Checks two claims about a build with the real compiler. Exits `1` when a claim is
+not proved, and `2` when the compiler gave no answer.
+
+**`gate leak-control`** compiles fixtures that must fail, each with the error it
+names. In `build.zig`, this adds a `leak-control` step:
+
+```zig
+_ = jig.addLeakControl(b, b.dependency("jig", .{}), .{ .boundaries = &.{.{
+    .name = "pure",
+    .control = b.path("test/pure/control.zig"),
+    .cases = &.{
+        .{ .name = "files", .path = b.path("test/pure/files.zig"), .expect = "has no member named 'AT'" },
+        .{ .name = "host", .path = b.path("test/pure/host.zig"), .expect = "no module named 'host'" },
+    },
+}} });
+```
+
+Zig lets every module import `std`, so what makes a module pure is the target. The
+default is `wasm32-freestanding`, where `std` has no current directory, no `Io` that
+talks to the system, no environment and no system calls. `x86_64-freestanding` is
+weaker: `std.os.linux` still works there. Modules that `.imports` leaves out cannot
+be imported either.
+
+- The control is the same module without the forbidden use, and must compile under
+  the same settings. Otherwise a broken setup would prove everything
+- `LEAK` is a case that compiles, `WRONG` one that fails with another error, and
+  `ERROR` a compiler that crashed, took too long or did not start
+- Only messages of errors count, not notes or quoted source lines
+- Not caught: code that nothing uses, because Zig does not analyze it; a `std.Io`
+  that the caller passes in; `extern` functions and inline assembly
+
+[`src/gate/fixtures`](src/gate/fixtures) has examples to copy from.
+
+**`gate repro-check`** runs `zig build` twice, each time with a new output directory
+and a new local cache, and compares every installed file. After a pass it writes a
+receipt, one line of JSON with the compiler, the target, and the size and SHA-256
+of each file. A receipt of an earlier run is deleted first.
+
+```zig
+_ = jig.addReproCheck(b, b.dependency("jig", .{}), .{ .target = "x86_64-linux", .optimize = "safe" });
+```
+
+- `.paths = .different` - build in two places, which also finds output that holds a
+  path of the cache. With `.same`, the default, both use one path after the other
+- `.global_cache = .fresh` - share nothing, so `compiler_rt` is built and packages
+  are fetched twice. With `.shared`, the default, both come from the cache of the user
+- `.args` - steps and options for `zig build`
+
+A pass is about this machine and this source directory. The receipt says what the two
+builds had in common. The `debug` mode of Zig 0.17.1 fails for `x86_64-linux` even
+with an empty program, unless `.use_llvm = true`.
 
 ## Scripts for agents
 
