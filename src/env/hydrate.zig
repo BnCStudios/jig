@@ -162,7 +162,8 @@ fn syncTool(ctx: *const Context, data: Io.Dir, root: []const u8, tool: *const To
 
     // Left behind by a process that was killed. Nobody else is in it, thanks to the lock.
     try data.deleteTree(io, staging_name);
-    defer data.deleteTree(io, staging_name) catch {};
+    var keep_staging = false;
+    defer if (!keep_staging) data.deleteTree(io, staging_name) catch {};
     try data.createDirPath(io, staging_name ++ "/scratch");
     try data.createDirPath(io, staging_name ++ "/tree/files");
     {
@@ -174,7 +175,10 @@ fn syncTool(ctx: *const Context, data: Io.Dir, root: []const u8, tool: *const To
     const had_old = if (rename(ctx, data, entry, staging_name ++ "/old")) |_| true else |err| if (err == error.FileNotFound) false else return err;
     rename(ctx, data, staging_name ++ "/tree", entry) catch |err| {
         // Restore the previous installation before deferred staging cleanup deletes it.
-        if (had_old) rename(ctx, data, staging_name ++ "/old", entry) catch {};
+        if (had_old) rename(ctx, data, staging_name ++ "/old", entry) catch |restore_err| {
+            keep_staging = true;
+            try ctx.say("{s} {s}: cannot restore previous install from {s}/old: {t}", .{ tool.name, tool.version, staging_name, restore_err });
+        };
         return err;
     };
     try ctx.say("{s} {s}: installed", .{ tool.name, tool.version });
