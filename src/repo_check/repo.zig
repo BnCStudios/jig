@@ -47,7 +47,7 @@ pub fn readDenylist(io: Io, arena: Allocator, path: []const u8) ![]const []const
 /// Checks the repo around `settings.dir`. Writes to `log` why it could not.
 pub fn checkRepo(gpa: Allocator, io: Io, arena: Allocator, settings: *const Settings, log: *Io.Writer) !Report {
     const top_line = try git(gpa, io, arena, settings, settings.dir, &.{ "rev-parse", "--show-toplevel" }, log);
-    const top = std.mem.trimEnd(u8, top_line, "\r\n");
+    const top = std.mem.cutSuffix(u8, top_line, "\n") orelse top_line;
     const tracked = try parseListing(arena, try git(gpa, io, arena, settings, top, &.{ "ls-files", "-s", "-z" }, log));
     var root = try Io.Dir.cwd().openDir(io, top, .{});
     defer root.close(io);
@@ -76,7 +76,7 @@ pub fn checkRepo(gpa: Allocator, io: Io, arena: Allocator, settings: *const Sett
 /// The whole file, or only its start when that shows that it is binary and no rule
 /// about its size applies.
 fn readFile(gpa: Allocator, io: Io, root: Io.Dir, path: []const u8) ![]u8 {
-    if (std.mem.findScalar(u8, path, '/') != null) {
+    if (!std.mem.eql(u8, path, "README.md") and !std.mem.eql(u8, path, "AGENTS.md")) {
         var file = try root.openFile(io, path, .{});
         defer file.close(io);
         var start: [rules.SNIFF_BYTES]u8 = undefined;
@@ -155,6 +155,7 @@ fn checkFormat(gpa: Allocator, io: Io, arena: Allocator, zig: []const u8, top: [
         });
         defer gpa.free(result.stdout);
         defer gpa.free(result.stderr);
+        if (result.term != .exited) return error.ZigFmtCrashed;
         if (!result.term.success()) {
             var lines = std.mem.tokenizeAny(u8, result.stdout, "\r\n");
             while (lines.next()) |line| try checker.add(.zig_fmt, try arena.dupe(u8, std.mem.cutPrefix(u8, line, "./") orelse line), null, "not formatted; run zig fmt", .{});

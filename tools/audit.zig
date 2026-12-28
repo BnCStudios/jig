@@ -79,23 +79,24 @@ fn writeDecls(arena: std.mem.Allocator, source: []const u8, prefix: []const u8, 
 
 fn checkBoundaries(io: Io, root: Io.Dir, out: *Io.Writer) !usize {
     var problems: usize = 0;
-    for (required_files) |path| if (!try exists(io, root, path)) {
+    for (required_files) |path| if (try kindOf(io, root, path) != .file) {
         try out.print("{s}: required file is missing\n", .{path});
         problems += 1;
     };
-    for (forbidden_paths) |path| if (try exists(io, root, path)) {
+    for (forbidden_paths) |path| if (try kindOf(io, root, path) != null) {
         try out.print("{s}: does not belong in this repo\n", .{path});
         problems += 1;
     };
     return problems;
 }
 
-fn exists(io: Io, root: Io.Dir, path: []const u8) !bool {
-    root.access(io, path, .{}) catch |err| switch (err) {
-        error.FileNotFound => return false,
+/// Null when nothing is there.
+fn kindOf(io: Io, root: Io.Dir, path: []const u8) !?Io.File.Kind {
+    const stat = root.statFile(io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return null,
         else => return err,
     };
-    return true;
+    return stat.kind;
 }
 
 const testing = std.testing;
@@ -126,6 +127,7 @@ test "a missing and a forbidden path are problems" {
     for (required_files) |path| try tmp.dir.writeFile(testing.io, .{ .sub_path = path, .data = "" });
     try testing.expectEqual(0, try checkBoundaries(testing.io, tmp.dir, &out.writer));
     try tmp.dir.deleteFile(testing.io, "LICENSE");
+    try tmp.dir.createDirPath(testing.io, "LICENSE");
     try tmp.dir.createDirPath(testing.io, ".ouroboros");
     try testing.expectEqual(2, try checkBoundaries(testing.io, tmp.dir, &out.writer));
 }

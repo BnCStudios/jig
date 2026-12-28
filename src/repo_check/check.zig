@@ -136,7 +136,10 @@ pub const Checker = struct {
     /// The rules that need only names and modes.
     pub fn checkPaths(self: *Checker) Allocator.Error!void {
         if (self.options.has_oss) for (required_files) |path| {
-            if (!self.paths.contains(path)) try self.add(.oss_baseline, path, null, "required file is missing or not tracked", .{});
+            const is_tracked = for (self.files) |file| {
+                if (std.mem.eql(u8, file.path, path)) break true;
+            } else false;
+            if (!is_tracked) try self.add(.oss_baseline, path, null, "required file is missing or not tracked", .{});
         };
         if (!self.options.allow_docs) for (forbidden_dirs) |dir| {
             for (self.files) |file| {
@@ -188,11 +191,11 @@ pub const Checker = struct {
     fn checkWorkarounds(self: *Checker, path: []const u8, text: []const u8) Allocator.Error!void {
         const syntax = Syntax.of(path) orelse return;
         const is_zig = std.mem.endsWith(u8, path, ".zig");
-        var is_in_block = false;
+        var state: Syntax.State = .code;
         var lines: Lines = .init(text);
         while (lines.next()) |line| {
             if (is_zig and std.mem.startsWith(u8, std.mem.trimStart(u8, line, " \t"), "\\\\")) continue;
-            if (syntax.hasWorkaround(line, &is_in_block))
+            if (syntax.hasWorkaround(line, &state))
                 try self.add(.workaround, path, lines.number, "comment announces a workaround; fix the cause", .{});
         }
     }
@@ -259,8 +262,25 @@ pub const Checker = struct {
     fn checkLinks(self: *Checker, path: []const u8, text: []const u8) Allocator.Error!void {
         var lines: Lines = .init(text);
         var fence: ?[]const u8 = null;
+        // Indented text is code after an empty line, except within a list.
+        var is_after_gap = true;
+        var is_in_list = false;
+        var is_definition_open = false;
         while (lines.next()) |raw| {
             const line = std.mem.trim(u8, raw, " \t\r");
+            if (fence == null) {
+                const is_indented = std.mem.startsWith(u8, raw, "    ") or std.mem.startsWith(u8, raw, "\t");
+                if (line.len == 0) {
+                    is_after_gap = true;
+                    is_definition_open = false;
+                    continue;
+                }
+                if (is_indented and is_after_gap and !is_in_list) continue;
+                if (isListItem(line)) {
+                    is_in_list = true;
+                } else if (is_after_gap and raw[0] != ' ' and raw[0] != '\t') is_in_list = false;
+                is_after_gap = false;
+            }
             const run = fenceOf(line);
             if (fence) |open| {
                 if (run.len >= open.len and run[0] == open[0] and run.len == line.len) fence = null;
@@ -270,7 +290,16 @@ pub const Checker = struct {
                 fence = run;
                 continue;
             }
-            if (definitionTarget(line)) |target| try self.checkLink(path, lines.number, target);
+            if (is_definition_open) {
+                is_definition_open = false;
+                if (destination(line)) |target| try self.checkLink(path, lines.number, target);
+                continue;
+            }
+            if (definitionTarget(line)) |target| {
+                is_definition_open = target.len == 0;
+                try self.checkLink(path, lines.number, target);
+                continue;
+            }
             var i: usize = 0;
             while (i < line.len) switch (line[i]) {
                 '\\' => i += 2,
@@ -278,7 +307,9 @@ pub const Checker = struct {
                 ']' => {
                     i += 1;
                     if (i < line.len and line[i] == '(') {
-                        if (linkTarget(line[i + 1 ..])) |target| try self.checkLink(path, lines.number, target);
+                        const link = linkTarget(line[i + 1 ..]) orelse continue;
+                        try self.checkLink(path, lines.number, link.target);
+                        i += 1 + link.len;
                     }
                 },
                 else => i += 1,
@@ -343,27 +374,63 @@ fn endOfCode(line: []const u8, start: usize) usize {
     return open;
 }
 
+fn isListItem(line: []const u8) bool {
+    const digits = std.mem.findNone(u8, line, "0123456789") orelse return false;
+    const markers: []const u8 = if (digits == 0) "-*+" else ".)";
+    if (std.mem.findScalar(u8, markers, line[digits]) == null) return false;
+    return digits + 1 == line.len or line[digits + 1] == ' ' or line[digits + 1] == '\t';
+}
+
+const Link = struct {
+    target: []const u8,
+    /// Of the target and the title after it.
+    len: usize,
+};
+
 /// The target at the start of `text`, which follows `](`. Null when it does not end.
-fn linkTarget(text: []const u8) ?[]const u8 {
-    const target = std.mem.trimStart(u8, text, " \t");
-    if (target.len > 0 and target[0] == '<') return target[1 .. std.mem.findScalar(u8, target, '>') orelse return null];
+fn linkTarget(text: []const u8) ?Link {
+    const start = std.mem.findNone(u8, text, " \t") orelse return null;
+    if (text[start] == '<') {
+        const end = std.mem.findScalarPos(u8, text, start, '>') orelse return null;
+        return .{ .target = text[start + 1 .. end], .len = endOfTitle(text, end + 1) };
+    }
     var depth: usize = 0;
-    for (target, 0..) |c, i| switch (c) {
+    for (text[start..], start..) |c, i| switch (c) {
         '(' => depth += 1,
-        ')' => if (depth == 0) return target[0..i] else {
+        ')' => if (depth == 0) return .{ .target = text[start..i], .len = i } else {
             depth -= 1;
         },
-        ' ', '\t' => return target[0..i],
+        ' ', '\t' => return .{ .target = text[start..i], .len = endOfTitle(text, i) },
         else => {},
     };
     return null;
+}
+
+/// Where the title at `start` ends, or `start` when there is none.
+fn endOfTitle(text: []const u8, start: usize) usize {
+    const open = std.mem.findNonePos(u8, text, start, " \t") orelse return start;
+    const close: u8 = switch (text[open]) {
+        '"', '\'' => text[open],
+        '(' => ')',
+        else => return start,
+    };
+    var i = open + 1;
+    while (i < text.len) : (i += 1) {
+        if (text[i] == '\\') i += 1 else if (text[i] == close) return i + 1;
+    }
+    return start;
 }
 
 /// The target of a line like `[name]: target`. Footnotes have none.
 fn definitionTarget(line: []const u8) ?[]const u8 {
     if (line.len < 2 or line[0] != '[' or line[1] == '^') return null;
     const end = std.mem.findScalar(u8, line, ']') orelse return null;
-    const rest = std.mem.trimStart(u8, std.mem.cutPrefix(u8, line[end + 1 ..], ":") orelse return null, " \t");
+    return destination(std.mem.cutPrefix(u8, line[end + 1 ..], ":") orelse return null);
+}
+
+/// The first word of `text`, or what is between `<` and `>`.
+fn destination(text: []const u8) ?[]const u8 {
+    const rest = std.mem.trimStart(u8, text, " \t");
     if (rest.len > 0 and rest[0] == '<') return rest[1 .. std.mem.findScalar(u8, rest, '>') orelse return null];
     return rest[0 .. std.mem.findAny(u8, rest, " \t") orelse rest.len];
 }
@@ -373,9 +440,15 @@ const Syntax = struct {
     /// Starts a comment that ends with the line.
     line: []const []const u8 = &.{},
     block: ?struct { open: []const u8, close: []const u8 } = null,
+    /// Quotes of strings that go over several lines.
+    long_quotes: []const []const u8 = &.{},
+
+    /// What a line starts in.
+    const State = union(enum) { code, block, string: []const u8 };
 
     const slash: Syntax = .{ .line = &.{"//"}, .block = .{ .open = "/*", .close = "*/" } };
     const hash: Syntax = .{ .line = &.{"#"} };
+    const python: Syntax = .{ .line = &.{"#"}, .long_quotes = &.{ "\"\"\"", "'''" } };
     const dash: Syntax = .{ .line = &.{"--"} };
     const semicolon: Syntax = .{ .line = &.{ ";", "#" } };
     const markup: Syntax = .{ .block = .{ .open = "<!--", .close = "-->" } };
@@ -390,7 +463,8 @@ const Syntax = struct {
         .{ .syntax = style, .extensions = &.{".css"} },
         .{ .syntax = dash, .extensions = &.{ ".lua", ".luau", ".sql", ".hs", ".elm", ".adb", ".ads" } },
         .{ .syntax = semicolon, .extensions = &.{ ".ini", ".lisp", ".clj", ".el", ".scm" } },
-        .{ .syntax = hash, .extensions = &.{ ".py", ".rb", ".sh", ".bash", ".zsh", ".pl", ".yml", ".yaml", ".toml", ".cmake", ".mk", ".ex", ".exs", ".r", ".jl", ".ps1" } },
+        .{ .syntax = python, .extensions = &.{ ".py", ".pyi", ".toml" } },
+        .{ .syntax = hash, .extensions = &.{ ".rb", ".sh", ".bash", ".zsh", ".pl", ".yml", ".yaml", ".cmake", ".mk", ".ex", ".exs", ".r", ".jl", ".ps1" } },
         .{ .syntax = slash, .extensions = &.{
             ".zig",  ".zon",  ".c",  ".h",  ".cc",    ".cpp", ".hpp", ".cs",    ".java", ".js",   ".jsx",   ".mjs", ".cjs", ".ts",
             ".tsx",  ".dart", ".go", ".rs", ".swift", ".kt",  ".kts", ".scala", ".scss", ".less", ".proto", ".m",   ".mm",  ".glsl",
@@ -409,36 +483,48 @@ const Syntax = struct {
         return unknown;
     }
 
-    /// Whether a comment in `line` starts with one of the phrases. `is_in_block`
+    /// Whether a comment in `line` starts with one of the phrases. `state`
     /// goes from each line to the next.
-    fn hasWorkaround(self: *const Syntax, line: []const u8, is_in_block: *bool) bool {
+    fn hasWorkaround(self: *const Syntax, line: []const u8, state: *State) bool {
         var i: usize = 0;
-        if (is_in_block.*) {
-            if (startsWithPhrase(line)) return true;
-            const close = self.block.?.close;
-            i = (std.mem.find(u8, line, close) orelse return false) + close.len;
-            is_in_block.* = false;
+        var is_found = false;
+        const open_until: ?[]const u8 = switch (state.*) {
+            .code => null,
+            .block => self.block.?.close,
+            .string => |quote| quote,
+        };
+        if (open_until) |close| {
+            const end = std.mem.find(u8, line, close);
+            if (state.* == .block) is_found = startsWithPhrase(line[0 .. end orelse line.len]);
+            i = (end orelse return is_found) + close.len;
+            state.* = .code;
         }
-        while (i < line.len) {
+        next: while (i < line.len) {
             const rest = line[i..];
             if (self.block) |block| if (std.mem.startsWith(u8, rest, block.open)) {
                 const body = rest[block.open.len..];
                 const end = std.mem.find(u8, body, block.close);
-                is_in_block.* = end == null;
-                if (startsWithPhrase(body)) return true;
-                i += block.open.len + (end orelse return false) + block.close.len;
+                is_found = is_found or startsWithPhrase(body);
+                if (end == null) state.* = .block;
+                i += block.open.len + (end orelse return is_found) + block.close.len;
                 continue;
+            };
+            for (self.long_quotes) |quote| if (std.mem.startsWith(u8, rest, quote)) {
+                const end = std.mem.find(u8, rest[quote.len..], quote);
+                if (end == null) state.* = .{ .string = quote };
+                i += quote.len + (end orelse return is_found) + quote.len;
+                continue :next;
             };
             for (self.line) |marker| {
                 if (std.mem.startsWith(u8, rest, marker) and isMarkerAllowed(marker[0], if (i == 0) ' ' else line[i - 1]))
-                    return startsWithPhrase(rest[marker.len..]);
+                    return is_found or startsWithPhrase(rest[marker.len..]);
             }
             i += switch (line[i]) {
                 '"', '\'', '`' => stringLength(rest),
                 else => 1,
             };
         }
-        return false;
+        return is_found;
     }
 
     /// `#` is often something else within a word, and `//` within a URL.
@@ -530,6 +616,11 @@ test "paths and modes are held to the baseline" {
         try testing.expectEqualStrings(want[1], have.path);
     }
 
+    // A directory of that name is no license.
+    var nested: Checker = try .init(fixture.arena.allocator(), &.{.{ .path = "LICENSE/a" }}, .{});
+    try nested.checkPaths();
+    try testing.expectEqualStrings("LICENSE", nested.findings.items[0].path);
+
     var lenient: Checker = try .init(fixture.arena.allocator(), files[4..8], .{ .has_oss = false, .allow_docs = true });
     try lenient.checkPaths();
     try testing.expectEqual(0, lenient.findings.items.len);
@@ -565,6 +656,8 @@ test "comments that announce a workaround" {
         .{ "a.c", "\"// hack\"; '//'; u = https://hack.example;\n// hackathon\n// a temporary file\n*hack = 1;\n", &.{} },
         .{ "a.rs", "fn f(x: &'a str) {} /// release  later\n", &.{1} },
         .{ "a.py", "x = 1 # temporary workaround\ny = \"# hack\"\nz = 7 // hack\n", &.{1} },
+        .{ "a.c", "/*\n * hack */\nworkaround();\n/* hack */ /*\n*/ hack();\n", &.{ 2, 4 } },
+        .{ "a.py", "a = \"\"\"b\n# hack\n\"\"\" # hack\n'''c''' # hack\n", &.{ 3, 4 } },
         .{ "a.sh", "echo $#hack 'it' # hack-ish\n", &.{1} },
         .{ "Makefile", "# release later\n", &.{1} },
         .{ "a.lua", "x() -- hack\n", &.{1} },
@@ -586,12 +679,24 @@ test "relative links of the README have to lead somewhere" {
         \\```
         \\[l]: src
         \\[^1]: gone
+        \\[m](src "see [n](gone)") [o](<src> '[p](gone)')
+        \\
+        \\    [q](gone)
+        \\
+        \\    [r](gone)
+        \\[s]:
+        \\  src
     , .{});
-    try fixture.expect(.readme_link, &.{ 1, 1, 2, 3, 4 }, "README.md",
+    try fixture.expect(.readme_link, &.{ 1, 1, 2, 3, 4, 6, 8, 9 }, "README.md",
         \\[a](gone.md) [`b`](src/A%20b.c "t")
         \\[c](../../issues)
         \\[d]: gone
         \\- [e](gone_(1).md)
+        \\
+        \\    [f](gone) in the list
+        \\[g]:
+        \\  gone
+        \\    [h](src "t") [i](gone)
     , .{});
     // Only the README at the root is read.
     try fixture.expect(.readme_link, &.{}, "src/README.md", "[a](gone.md)", .{});
