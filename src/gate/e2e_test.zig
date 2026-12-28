@@ -337,3 +337,121 @@ test "a build that gives the same bytes gets a receipt, and one that does not lo
     try expectContains(failed, "use of undeclared identifier 'missing'");
     try f.expectNoReceipt();
 }
+
+/// A stand-in for the compiler. When it is asked who it is for the second time, the
+/// builds are done, and it starts a check of its own in the same directory.
+const nesting_compiler =
+    \\#!/bin/sh
+    \\if [ "$1" = build ]; then
+    \\    mkdir -p "$3"
+    \\    echo same > "$3/out"
+    \\    : > built
+    \\    exit 0
+    \\fi
+    \\if [ -e built ] && [ -z "$GATE_TEST_NESTED" ]; then
+    \\    GATE_TEST_NESTED=1 "$GATE_TEST_PROGRAM" repro-check --zig ./zig --receipt old.json > nested 2>&1
+    \\    echo "exit $?" >> nested
+    \\fi
+    \\echo '.{ .version = "1.0.0", .zig_exe = "zig", .lib_dir = "." }'
+    \\
+;
+
+test "a receipt is written and deleted only by the check that holds the directory" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const f: *Fixture = try .init();
+    defer f.deinit();
+    try f.write("zig", nesting_compiler);
+    try f.tmp.dir.setFilePermissions(testing.io, "zig", .fromMode(0o755), .{});
+    try f.write("old.json", "from the check that runs");
+    try f.environ.put("GATE_TEST_PROGRAM", f.gate);
+    try expectContains(try f.runWith("./zig", 0, "repro-check", &.{ "--receipt", "receipt.json" }), "1 artifacts are the same");
+    try expectContains(try f.read("receipt.json"), "\"reproducible\"");
+    const nested = try f.read("nested");
+    try expectContains(nested, "gate: OtherCheckRuns");
+    try expectContains(nested, "exit 2\n");
+    try testing.expectEqualStrings("from the check that runs", try f.read("old.json"));
+    // Without a directory to work in, there is no other check that could own it.
+    try expectContains(try f.runWith("./zig", 2, "repro-check", &.{ "--receipt", "old.json", "--project", "no-such-directory" }), "gate: FileNotFound");
+    try testing.expectError(error.FileNotFound, f.tmp.dir.access(testing.io, "old.json", .{}));
+}
+
+/// Writes down which global cache a build is given and what is in it, and then runs the
+/// real compiler with the usual one. In an empty one, Zig first compiles its own build
+/// system, which takes minutes.
+const recording_compiler =
+    \\#!/bin/sh
+    \\if [ "$1" != build ]; then
+    \\    echo '.{ .version = "1.0.0", .zig_exe = "zig", .lib_dir = "." }'
+    \\    exit 0
+    \\fi
+    \\echo "$ZIG_GLOBAL_CACHE_DIR" >> caches
+    \\ls "$ZIG_GLOBAL_CACHE_DIR" >> caches 2> /dev/null
+    \\mkdir -p "$ZIG_GLOBAL_CACHE_DIR/used"
+    \\unset ZIG_GLOBAL_CACHE_DIR
+    \\if [ -n "$GATE_TEST_CACHE" ]; then export ZIG_GLOBAL_CACHE_DIR="$GATE_TEST_CACHE"; fi
+    \\exec "$GATE_TEST_ZIG" "$@"
+    \\
+;
+
+test "a fresh check fetches packages, and does not take what lies in the project" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const f: *Fixture = try .init();
+    defer f.deinit();
+    const arena = f.arena.allocator();
+    var archive: Io.Writer.Allocating = .init(arena);
+    var tar: std.tar.Writer = .{ .underlying_writer = &archive.writer };
+    // Zig 0.17.1 gives an archive with one directory around all of it two hashes.
+    try tar.writeFileBytes("text", "from the archive\n", .{});
+    try tar.writeFileBytes("other", "", .{});
+    try tar.finishPedantically();
+    try f.write("dep.tar", archive.written());
+    const url = try arena.print("file://{s}/dep.tar", .{f.root});
+    const fetched = try std.process.run(arena, testing.io, .{
+        .argv = &.{ paths.zig, "fetch", "--pkg-dir", "fetched", url },
+        .cwd = .{ .path = f.root },
+        .environ_map = &f.environ,
+    });
+    errdefer std.debug.print("{s}\n", .{fetched.stderr});
+    try testing.expect(fetched.term.success());
+    const hash = std.mem.trimEnd(u8, fetched.stdout, "\r\n");
+
+    const name = "fetcher";
+    try f.write("build.zig.zon", try arena.print(
+        \\.{{
+        \\    .name = .{s},
+        \\    .version = "0.0.0",
+        \\    .fingerprint = 0x{x},
+        \\    .paths = .{{""}},
+        \\    .dependencies = .{{ .dep = .{{ .url = "{s}", .hash = "{s}" }} }},
+        \\}}
+        \\
+    , .{ name, @as(u64, std.hash.Crc32.hash(name)) << 32 | 1, url, hash }));
+    try f.write("build.zig",
+        \\const std = @import("std");
+        \\
+        \\pub fn build(b: *std.Build) void {
+        \\    b.getInstallStep().dependOn(&b.addInstallFile(b.dependency("dep", .{}).path("text"), "text").step);
+        \\}
+        \\
+    );
+    const local = try arena.print("zig-pkg/{s}", .{hash});
+    try f.tmp.dir.createDirPath(testing.io, local);
+    try f.write(try arena.print("{s}/text", .{local}), "edited\n");
+
+    try f.write("zig", recording_compiler);
+    try f.tmp.dir.setFilePermissions(testing.io, "zig", .fromMode(0o755), .{});
+    try f.environ.put("GATE_TEST_ZIG", paths.zig);
+    try f.environ.put("GATE_TEST_CACHE", f.environ.get("ZIG_GLOBAL_CACHE_DIR") orelse "");
+    _ = try f.runWith("./zig", 0, "repro-check", &.{ "--receipt", "receipt.json", "--global-cache", "fresh" });
+    const receipt = try std.json.parseFromSliceLeaky(Receipt, arena, try f.read("receipt.json"), .{});
+    try testing.expectEqual(1, receipt.artifacts.len);
+    try testing.expectEqual("from the archive\n".len, receipt.artifacts[0].size);
+    // Both had the same path, and nothing was in it.
+    const cache = try std.fs.path.join(arena, &.{ f.root, ".zig-cache/gate/jig-repro/build/global" });
+    try testing.expectEqualStrings(try arena.print("{s}\n{s}\n", .{ cache, cache }), try f.read("caches"));
+
+    // The real compiler goes by that variable.
+    try f.environ.put("ZIG_GLOBAL_CACHE_DIR", cache);
+    const env = try std.process.run(arena, testing.io, .{ .argv = &.{ paths.zig, "env" }, .cwd = .{ .path = f.root }, .environ_map = &f.environ });
+    try expectContains(env.stdout, "jig-repro/build/global");
+}

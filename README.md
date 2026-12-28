@@ -466,9 +466,10 @@ Several agents on one host start builds that know nothing of each other. Under
 - **Memory.** A build has not allocated anything when it starts, so it counts with
   what it reserved: `available - reserved and not used yet - request` has to stay
   above the limit. What a build uses is measured on Linux only, where limits of
-  control groups count too. On macOS and Windows its whole reservation counts for as
-  long as it runs, which can let others wait longer than needed. When the available
-  memory is unknown, the command does not start.
+  control groups count too, and memory that its processes share counts once. On macOS
+  and Windows its whole reservation counts for as long as it runs, which can let others
+  wait longer than needed. When the available memory is unknown, the command does not
+  start.
 - **Order.** First come, first served. Nobody overtakes, so a large request is not
   starved by small ones, and jobs can be idle while it waits.
 - **Exit code** is the one of the command. `125` means that it was not started: it
@@ -476,8 +477,11 @@ Several agents on one host start builds that know nothing of each other. Under
   more than there can ever be.
 - **Seats** are file locks, which the system releases however a process ends. Do not
   delete the lock files while something runs. A daemon that a build leaves behind does
-  not keep the seat. When `jig govern` itself is killed, its command is ended: on Windows
-  with everything it started, elsewhere by SIGTERM, and SIGKILL five seconds later.
+  not keep the seat. When `jig govern` itself is killed, its command is ended with
+  everything it started, such as compilers: on Windows at once, elsewhere by SIGTERM,
+  and SIGKILL five seconds later. The seat is free after that. For this, a command has a
+  process group of its own on Linux and macOS. Ctrl-C and Ctrl-Z reach it there, and it
+  can read from the terminal. A program that leaves the group is not ended.
 - **Inside of another one**, `jig govern` runs at once on the grant of the outer one,
   and fails when it asks for more. Several inside of one grant share it unchecked.
 - **Directory.** `--dir`, `JIG_GOVERN_DIR`, or `jig/govern/<host>` in the cache
@@ -571,7 +575,8 @@ be imported either.
 - The control is the same module without the forbidden use, and must compile under
   the same settings. Otherwise a broken setup would prove everything
 - `LEAK` is a case that compiles, `WRONG` one that fails with another error, and
-  `ERROR` a compiler that crashed, took too long or did not start
+  `ERROR` a compiler that crashed, took too long, did not start, or gave an answer and
+  then failed
 - Only messages of errors count, not notes or quoted source lines
 - Not caught: code that nothing uses, because Zig does not analyze it; a `std.Io`
   that the caller passes in; `extern` functions and inline assembly
@@ -590,8 +595,13 @@ _ = jig.addReproCheck(b, b.dependency("jig", .{}), .{ .target = "x86_64-linux", 
 - `.paths = .different` - build in two places, which also finds output that holds a
   path of the cache. With `.same`, the default, both use one path after the other
 - `.global_cache = .fresh` - share nothing, so `compiler_rt` is built and packages
-  are fetched twice. With `.shared`, the default, both come from the cache of the user
-- `.args` - steps and options for `zig build`
+  are fetched twice, each time into an empty directory. With `.shared`, the default,
+  both builds use the cache of the user, and packages in `zig-pkg` of the project
+- `.args` - steps and options for `zig build`, but not `--pkg-dir` and others that would
+  undo the check
+- `--work DIR` of the command line - the builds are in `DIR/jig-repro`. When that exists
+  and no check has made it, or when the project is in it, the check exits `2` and deletes
+  nothing. While one check runs there, another one exits `2` and leaves its receipt alone
 
 A pass is about this machine and this source directory. The receipt says what the two
 builds had in common. The `debug` mode of Zig 0.17.1 fails for `x86_64-linux` even

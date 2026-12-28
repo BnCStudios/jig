@@ -89,11 +89,18 @@ const Fixture = struct {
 
     /// Runs `wait` under a governor, and returns once it runs.
     fn holder(self: *Fixture, options: []const []const u8) !Holder {
+        return self.holderOf(options, &.{"wait"});
+    }
+
+    /// The same for a command that writes the number of a process.
+    fn holderOf(self: *Fixture, options: []const []const u8, command: []const []const u8) !Holder {
         var child = try std.process.spawn(io, .{
-            .argv = try self.argvOf(options, &.{"wait"}),
+            .argv = try self.argvOf(options, command),
             .environ_map = &self.environ,
             .stdin = .pipe,
             .stdout = .pipe,
+            // Of its own, as a shell or a timeout starts it.
+            .pgid = if (builtin.os.tag == .windows) null else 0,
         });
         errdefer child.kill(io);
         var buffer: [32]u8 = undefined;
@@ -196,6 +203,51 @@ test "a governor that is killed leaves neither its seat nor its command behind" 
     var buffer: [16]u8 = undefined;
     var reader = holder.child.stdout.?.readerStreaming(io, &buffer);
     try testing.expectEqual(0, try reader.interface.discardRemaining());
+}
+
+test "no seat is free while something that the command started still runs" {
+    // On Windows, nothing outlives the job.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const fixture: *Fixture = try .init();
+    defer fixture.deinit();
+    const Row = struct { signal: std.posix.SIG, is_group: bool, manner: []const u8 };
+    for ([_]Row{
+        .{ .signal = .KILL, .is_group = false, .manner = "stubborn" },
+        // What a timeout does.
+        .{ .signal = .KILL, .is_group = true, .manner = "tame" },
+        .{ .signal = .TERM, .is_group = false, .manner = "stubborn" },
+        .{ .signal = .TERM, .is_group = true, .manner = "tame" },
+    }) |row| {
+        errdefer std.debug.print("{t} to {s}, {s}\n", .{ row.signal, if (row.is_group) "a group" else "one process", row.manner });
+        // The command itself ends at SIGTERM, and what it has started does not have to.
+        var holder = try fixture.holderOf(&.{}, &.{ "tree", row.manner });
+        defer holder.child.kill(io);
+        defer std.posix.kill(@intCast(holder.pid), .KILL) catch {};
+        const governor = holder.child.id.?;
+        try std.posix.kill(if (row.is_group) -governor else governor, row.signal);
+        try expectExit(7, try fixture.run(&.{ "--wait", "30s" }, &.{ "exit", "7" }));
+        try testing.expectError(error.ProcessNotFound, std.posix.kill(@intCast(holder.pid), @fromBackingInt(0)));
+    }
+}
+
+test "the keys of a terminal reach a command in its own process group" {
+    // The test makes a terminal with system calls.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const fixture: *Fixture = try .init();
+    defer fixture.deinit();
+    const Row = struct { []const u8, []const []const u8, u8 };
+    for ([_]Row{
+        .{ "\x03", &.{ "stay", "tame" }, 130 },
+        // The end of the input, so the command has to be able to read from there.
+        .{ "\x04", &.{"wait"}, 0 },
+        .{ "\x03", &.{"wait"}, 130 },
+    }) |row| {
+        const result = try fixture.exec(try std.mem.concat(fixture.arena, []const u8, &.{ &.{ fixture.probe, "terminal", row[0] }, row[1] }));
+        try expectExit(row[2], result);
+        const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trimEnd(u8, result.stdout, "\n"), 10);
+        try testing.expectError(error.ProcessNotFound, std.posix.kill(pid, @fromBackingInt(0)));
+        try expectExit(0, try fixture.run(&.{ "--wait", "0s" }, &.{ "exit", "0" }));
+    }
 }
 
 test "a command that does not get its turn is not started" {

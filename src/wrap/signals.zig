@@ -6,22 +6,50 @@ const builtin = @import("builtin");
 const posix = std.posix;
 
 const has_signals = builtin.os.tag != .windows and builtin.os.tag != .wasi;
-const forwarded = [_]posix.SIG{ .HUP, .INT, .QUIT, .TERM };
+/// They ask a command to end.
+const ending = [_]posix.SIG{ .HUP, .INT, .QUIT, .TERM };
+/// Ctrl-Z, and going on after it.
+const pausing = [_]posix.SIG{ .TSTP, .CONT };
 
-/// The running command, or 0.
+/// Where this process is, seen from the terminal.
+pub const Place = enum(u8) {
+    /// In one process group with the command, which gets the keys itself.
+    beside,
+    /// In the group that gets the keys, while the command is in another one. It has
+    /// to pass them on, and it stops and goes on together with the command.
+    front,
+    /// Between such a process and the command, in a group of its own.
+    between,
+};
+
+var place: std.atomic.Value(Place) = .init(.beside);
+/// The running command, minus the number of its process group, or 0.
 var target: std.atomic.Value(i32) = .init(0);
 /// A signal that came before the command was running, or 0.
 var early: std.atomic.Value(u32) = .init(0);
+/// Whether one of `ending` was caught.
+var is_ending: std.atomic.Value(bool) = .init(false);
 
 /// Call this before the command is started.
 pub fn catchAll() void {
+    catchFrom(.beside);
+}
+
+/// The same for a process that is somewhere else than its command.
+pub fn catchFrom(own_place: Place) void {
     if (!has_signals) return;
+    place.store(own_place, .release);
+    install(&ending);
+    if (own_place != .beside) install(&pausing);
+}
+
+fn install(caught: []const posix.SIG) void {
     const action: posix.Sigaction = .{
         .handler = .{ .sigaction = handle },
         .mask = posix.sigemptyset(),
         .flags = posix.SA.SIGINFO | posix.SA.RESTART,
     };
-    for (forwarded) |signal| {
+    for (caught) |signal| {
         var old: posix.Sigaction = undefined;
         posix.sigaction(signal, null, &old);
         // `nohup` ignores a signal, and the command inherits that.
@@ -31,22 +59,66 @@ pub fn catchAll() void {
 }
 
 fn handle(signal: posix.SIG, info: *const posix.siginfo_t, _: ?*anyopaque) callconv(.c) void {
+    const own_place = place.load(.acquire);
     // A key such as Ctrl-C goes to the whole process group, so the command has
     // got it already. A second one can mean "stop at once".
-    if (info.code > 0) return;
-    const pid = target.load(.acquire);
-    if (pid > 0) {
-        posix.kill(pid, signal) catch {};
-    } else early.store(@backingInt(signal), .release);
+    if (info.code > 0 and own_place == .beside) return;
+    const to = target.load(.acquire);
+    if (to != 0) posix.kill(to, signal) catch {};
+    switch (signal) {
+        .CONT => {},
+        .TSTP => if (own_place == .front) stopHere(),
+        else => {
+            if (to == 0) early.store(@backingInt(signal), .release);
+            is_ending.store(true, .release);
+        },
+    }
+}
+
+/// Does what Ctrl-Z does to a program that does not catch it, so that a shell takes the
+/// terminal back. Returns when it goes on.
+fn stopHere() void {
+    var caught: posix.Sigaction = undefined;
+    posix.sigaction(.TSTP, &.{
+        .handler = .{ .handler = posix.SIG.DFL },
+        .mask = posix.sigemptyset(),
+        .flags = 0,
+    }, &caught);
+    posix.raise(.TSTP) catch {};
+    // It is blocked while it is handled, and takes effect here.
+    var set = posix.sigemptyset();
+    posix.sigaddset(&set, .TSTP);
+    var blocked: posix.sigset_t = undefined;
+    posix.sigprocmask(posix.SIG.UNBLOCK, &set, &blocked);
+    posix.sigprocmask(posix.SIG.SETMASK, &blocked, null);
+    posix.sigaction(.TSTP, &caught, null);
+    // Without a shell that could let it go on, the system did not stop it at all, and
+    // then there is no SIGCONT to pass on either.
+    const to = target.load(.acquire);
+    if (to != 0) posix.kill(to, .CONT) catch {};
 }
 
 /// Forwards signals to `child` from now on.
 pub fn follow(child: *const std.process.Child) void {
     if (!has_signals) return;
-    const pid = child.id orelse return;
-    target.store(pid, .release);
+    followId(child.id orelse return);
+}
+
+/// The same for all processes in the group of `child`, which it must lead.
+pub fn followGroup(child: *const std.process.Child) void {
+    if (!has_signals) return;
+    followId(-(child.id orelse return));
+}
+
+fn followId(id: i32) void {
+    target.store(id, .release);
     const signal = early.swap(0, .acq_rel);
-    if (signal != 0) posix.kill(pid, @fromBackingInt(@intCast(signal))) catch {};
+    if (signal != 0) posix.kill(id, @fromBackingInt(@intCast(signal))) catch {};
+}
+
+/// Whether this process was asked to end, and has passed that on.
+pub fn isEnding() bool {
+    return is_ending.load(.acquire);
 }
 
 /// Call this once the command has ended, because its number can be used again.

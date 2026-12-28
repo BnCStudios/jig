@@ -9,7 +9,9 @@
 //!          is less. The limits of a job object around this process are not seen.
 //!
 //! What a build uses is only measured on Linux: the anonymous memory of all processes
-//! below its governor. Elsewhere, and for a process that left the tree, it is zero,
+//! below its governor. A page that several processes share after a fork is there once,
+//! so each counts with its share, see `linux.Use`. Too much would be taken for memory
+//! that the build has already got, and let others in too early. Elsewhere, and for a process that left the tree, it is zero,
 //! so a build counts with its whole reservation on top of what it uses.
 
 const std = @import("std");
@@ -244,13 +246,41 @@ const linux = struct {
             const stat = Stat.parse(readOf(io, proc, pid, "stat", &buffer) orelse continue) orelse continue;
             try processes.put(arena, pid, stat);
         }
+        const uses = try arena.alloc(Use, trees.len);
+        @memset(uses, .{});
         for (processes.keys()) |pid| {
-            const tree = owner(&processes, trees, pid) orelse continue;
+            const index = owner(&processes, trees, pid) orelse continue;
             var buffer: [16 * 1024]u8 = undefined;
             // Pages of files are shared, and can be dropped.
-            tree.used +|= kibibytes(readOf(io, proc, pid, "status", &buffer) orelse continue, "RssAnon:") orelse continue;
+            if (readOf(io, proc, pid, "smaps_rollup", &buffer)) |text| if (kibibytes(text, "Pss_Anon:")) |share| {
+                uses[index].addShare(share);
+                continue;
+            };
+            uses[index].addWhole(kibibytes(readOf(io, proc, pid, "status", &buffer) orelse continue, "RssAnon:") orelse continue);
         }
+        for (trees, uses) |*tree, *use| tree.used = use.total();
     }
+
+    /// Adds up the processes of one build to no more than they use together.
+    const Use = struct {
+        shares: u64 = 0,
+        largest: u64 = 0,
+
+        /// Of a process whose shared pages are divided among those that have them.
+        fn addShare(self: *Use, bytes: u64) void {
+            self.shares +|= bytes;
+        }
+
+        /// Of a process where only the sum of all its pages is known, as with an older
+        /// kernel. Any of them can be pages of another process too.
+        fn addWhole(self: *Use, bytes: u64) void {
+            self.largest = @max(self.largest, bytes);
+        }
+
+        fn total(self: *const Use) u64 {
+            return @max(self.shares, self.largest);
+        }
+    };
 
     fn readOf(io: Io, proc: Io.Dir, pid: u32, name: []const u8, buffer: []u8) ?[]const u8 {
         var path_buffer: [32]u8 = undefined;
@@ -258,13 +288,13 @@ const linux = struct {
         return proc.readFile(io, sub_path, buffer) catch null;
     }
 
-    /// The tree that `pid` is in. The number of a governor can be used again after
+    /// The index of the tree that `pid` is in. The number of a governor can be used again after
     /// it, or in another container, so the time of its start has to match.
-    fn owner(processes: *const Processes, trees: []Tree, pid: u32) ?*Tree {
+    fn owner(processes: *const Processes, trees: []const Tree, pid: u32) ?usize {
         var next = pid;
         for (0..MAX_DEPTH) |_| {
             const stat = processes.get(next) orelse return null;
-            for (trees) |*tree| if (tree.pid == next and tree.started != 0 and tree.started == stat.started) return tree;
+            for (trees, 0..) |*tree, index| if (tree.pid == next and tree.started != 0 and tree.started == stat.started) return index;
             next = stat.parent;
         }
         return null;
@@ -395,7 +425,7 @@ test "a process belongs to the governor above it" {
         try processes.put(testing.allocator, row[0], .{ .parent = row[1], .started = row[2] });
     }
     var trees = [_]Tree{ .{ .pid = 10, .started = 50 }, .{ .pid = 20, .started = 99 }, .{ .pid = 1, .started = 0 } };
-    try testing.expectEqual(&trees[0], linux.owner(&processes, &trees, 12).?);
+    try testing.expectEqual(0, linux.owner(&processes, &trees, 12).?);
     // Another process has that number now, or its start is not known.
     try testing.expectEqual(null, linux.owner(&processes, &trees, 20));
     try testing.expectEqual(null, linux.owner(&processes, &trees, 1));
@@ -414,6 +444,45 @@ test "the use of this process is measured where it can be" {
     _ = try readSystem(null, testing.allocator, testing.io, &trees);
     try testing.expect(trees[0].used >= bytes.len);
     try testing.expectEqual(0, trees[1].used);
+}
+
+test "memory that a fork shares counts once" {
+    var use: linux.Use = .{};
+    use.addShare(30);
+    use.addShare(30);
+    try testing.expectEqual(60, use.total());
+    // These two can be the same pages, and those from above.
+    use.addWhole(50);
+    use.addWhole(70);
+    try testing.expectEqual(70, use.total());
+
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const system = std.os.linux;
+    const bytes = try testing.allocator.alloc(u8, 64 * 1024 * 1024);
+    defer testing.allocator.free(bytes);
+    @memset(bytes, 1);
+    var children: [3]std.posix.pid_t = undefined;
+    var started: usize = 0;
+    defer for (children[0..started]) |pid| {
+        std.posix.kill(pid, .KILL) catch {};
+        var status: i32 = undefined;
+        _ = system.waitpid(pid, &status, 0);
+    };
+    for (&children) |*pid| {
+        const result = system.fork();
+        try testing.expectEqual(.SUCCESS, system.errno(result));
+        // Only system calls: the other threads of this process are not there.
+        if (result == 0) while (true) {
+            _ = system.pause();
+        };
+        pid.* = @intCast(result);
+        started += 1;
+    }
+    var trees = [_]Tree{.{ .pid = ownPid(), .started = ownStart(testing.io) }};
+    _ = try readSystem(null, testing.allocator, testing.io, &trees);
+    // On a kernel without shares, the largest process stands for all.
+    try testing.expect(trees[0].used >= bytes.len);
+    try testing.expect(trees[0].used < 2 * bytes.len);
 }
 
 test "macOS pages are counted once" {

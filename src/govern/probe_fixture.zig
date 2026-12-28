@@ -30,7 +30,7 @@ pub fn main(init: std.process.Init) !u8 {
     var stdout = Io.File.stdout().writerStreaming(io, &buffer);
     const out = &stdout.interface;
     const rest = args[1..];
-    const code: u8 = switch (std.meta.stringToEnum(enum { env, exit, touch, wait, hold, leave, linger }, args[0]) orelse return 2) {
+    const code: u8 = switch (std.meta.stringToEnum(enum { env, exit, touch, wait, hold, leave, linger, tree, stay, terminal }, args[0]) orelse return 2) {
         .env => code: {
             for (rest) |name| try out.print("{s}={s}\n", .{ name, init.environ_map.get(name) orelse "(none)" });
             break :code 0;
@@ -63,6 +63,31 @@ pub fn main(init: std.process.Init) !u8 {
             });
             break :code 0;
         },
+        // Starts `stay`, as a build starts a compiler, and waits like `wait`.
+        .tree => code: {
+            _ = try std.process.spawn(io, .{
+                .argv = &.{ try std.process.executablePathAlloc(io, arena), "stay", rest[0] },
+                .stdin = .ignore,
+            });
+            var input: [64]u8 = undefined;
+            var stdin = Io.File.stdin().readerStreaming(io, &input);
+            _ = try stdin.interface.discardRemaining();
+            break :code 0;
+        },
+        // Runs for longer than any test, and does not read its input. Named `stubborn`,
+        // it is only ended by SIGKILL.
+        .stay => code: {
+            if (builtin.os.tag != .windows and std.mem.eql(u8, rest[0], "stubborn")) std.posix.sigaction(.TERM, &.{
+                .handler = .{ .handler = std.posix.SIG.IGN },
+                .mask = std.posix.sigemptyset(),
+                .flags = 0,
+            }, null);
+            try out.print("{d}\n", .{govern.probe.ownPid()});
+            try out.flush();
+            try io.sleep(.fromSeconds(120), .awake);
+            break :code 0;
+        },
+        .terminal => try atTerminal(arena, io, rest[0], rest[1..], out),
         // Writes one file, waits for another one, and then writes `<first>.end`.
         .linger => code: {
             const cwd = Io.Dir.cwd();
@@ -77,6 +102,59 @@ pub fn main(init: std.process.Init) !u8 {
     };
     try out.flush();
     return code;
+}
+
+/// Runs `jig govern -- <command>` at a new terminal, and types `keys` once the command
+/// has written a line, which is repeated. Returns the exit code as a shell shows it.
+fn atTerminal(arena: Allocator, io: Io, keys: []const u8, command: []const []const u8, out: *Io.Writer) !u8 {
+    if (builtin.os.tag != .linux) return error.Unsupported;
+    const linux = std.os.linux;
+    const expect = struct {
+        fn expect(result: usize) !void {
+            if (linux.errno(result) != .SUCCESS) return error.NoTerminal;
+        }
+    }.expect;
+    try expect(linux.setsid());
+    const keyboard = try Io.Dir.cwd().openFile(io, "/dev/ptmx", .{ .mode = .read_write });
+    var unlock: c_int = 0;
+    try expect(linux.ioctl(keyboard.handle, linux.T.IOCSPTLCK, @intFromPtr(&unlock)));
+    var number: c_uint = undefined;
+    try expect(linux.ioctl(keyboard.handle, linux.T.IOCGPTN, @intFromPtr(&number)));
+    const terminal = try Io.Dir.cwd().openFile(io, try arena.print("/dev/pts/{d}", .{number}), .{ .mode = .read_write });
+    try expect(linux.ioctl(terminal.handle, linux.T.IOCSCTTY, 0));
+    // This process is in the group that gets Ctrl-C, as a shell that runs a script is.
+    // Unlike one that is ignored, a signal that is caught is not inherited so.
+    std.posix.sigaction(.INT, &.{
+        .handler = .{ .handler = struct {
+            fn ignore(_: std.posix.SIG) callconv(.c) void {}
+        }.ignore },
+        .mask = std.posix.sigemptyset(),
+        .flags = std.posix.SA.RESTART,
+    }, null);
+    var late = try io.concurrent(giveUp, .{io});
+    defer late.cancel(io);
+    const self = try std.process.executablePathAlloc(io, arena);
+    var child = try std.process.spawn(io, .{
+        .argv = try std.mem.concat(arena, []const u8, &.{ &.{ self, "govern", "--", self }, command }),
+        .stdin = .{ .file = terminal },
+        .stdout = .{ .file = terminal },
+        .stderr = .{ .file = terminal },
+    });
+    var buffer: [256]u8 = undefined;
+    var screen = keyboard.readerStreaming(io, &buffer);
+    const line = std.mem.trimEnd(u8, try screen.interface.takeDelimiterInclusive('\n'), "\r\n");
+    try out.print("{s}\n", .{line});
+    try keyboard.writeStreamingAll(io, keys);
+    return switch (try child.wait(io)) {
+        .exited => |code| code,
+        .signal => |signal| @truncate(128 + @as(u32, @backingInt(signal))),
+        else => 1,
+    };
+}
+
+fn giveUp(io: Io) void {
+    io.sleep(.fromSeconds(20), .awake) catch return;
+    std.process.exit(3);
 }
 
 const Host = struct {
