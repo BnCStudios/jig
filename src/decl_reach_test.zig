@@ -818,6 +818,30 @@ test "files that only dead code embeds are left out" {
     try testing.expectEqual(1, (try caseDigest(&repo)).unresolved_count);
 }
 
+test "names of embedded files that change places change the digest" {
+    var repo: TestRepo = try .init(&.{
+        .{ "a/root.zig", "test { _ = @embedFile(\"left\"); _ = @embedFile(\"right\"); }" },
+        .{ "a/1.txt", "1" },
+        .{ "a/2.txt", "2" },
+    });
+    defer repo.deinit();
+    var cache: Cache = try .init(testing.allocator);
+    defer cache.deinit();
+    var digests: [2]Digest = undefined;
+    for (&digests, [_][2][]const u8{ .{ "a/1.txt", "a/2.txt" }, .{ "a/2.txt", "a/1.txt" } }) |*digest, paths| {
+        var graph: affected_tests.Graph = try .create(testing.allocator, testing.io, repo.tmp.dir);
+        defer graph.destroy();
+        try graph.addTarget("a", "a/root.zig");
+        try graph.addModule("left", paths[0]);
+        try graph.addModule("right", paths[1]);
+        try graph.load();
+        const plan = graph.makePlan(affected_tests.test_salt, &cache, false);
+        try testing.expectEqual(.declaration, plan.items[0].scope.granularity);
+        digest.* = plan.items[0].digest;
+    }
+    try testing.expect(!std.mem.eql(u8, &digests[0], &digests[1]));
+}
+
 test "an imported .zon file counts as a whole" {
     var repo: TestRepo = try .init(&.{
         .{ "a/root.zig", "const data: struct { x: u8 } = @import(\"data.zon\"); test { _ = data; }" },
@@ -886,6 +910,10 @@ test "planning survives a failing allocation with whole files" {
         const scope = graph.makePlan(affected_tests.test_salt, &cache, false).items[0].scope;
         if (scope.granularity == .declaration) break;
         try testing.expectEqual(.out_of_memory, scope.reason);
+        // What was read in part is not trusted later, when there is memory again.
+        failing.fail_index = std.math.maxInt(usize);
+        const later = graph.makePlan(affected_tests.test_salt, &cache, false).items[0].scope;
+        try testing.expectEqual(.out_of_memory, later.reason);
         fallback_count += 1;
     }
     try testing.expect(fallback_count > 10);

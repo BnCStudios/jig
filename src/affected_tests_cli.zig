@@ -57,7 +57,7 @@ const usage =
     \\  --input <path>            File every target depends on, repeatable
     \\                            (build.zig and build.zig.zon always are)
     \\  --granularity <g>         What a target depends on (default: declaration if
-    \\                            the command is {zig} test with {entry}, or file)
+    \\                            the command is a plain {zig} test {entry}, or file)
     \\                              declaration  what its tests can reach in the
     \\                                           files it imports. The entry has to
     \\                                           be the root file of the module
@@ -224,13 +224,20 @@ pub const Options = struct {
 
     /// Whether the command runs the compiler that `--zig` names.
     /// Whether the command is known to test the module of the entry and no other.
-    /// A step of a build script can do anything.
+    /// A step of a build script can do anything, and so can an option that is not
+    /// known here: it may take `{entry}` as its value.
     fn testsOnlyEntry(options: *const Options) bool {
+        const Word = enum { @"{entry}", @"{test_filters}", @"-O", @"-O{optimize}", @"-lc" };
         var words = std.mem.tokenizeScalar(u8, options.exec, ' ');
         if (!std.mem.eql(u8, words.next() orelse return false, "{zig}")) return false;
         if (!std.mem.eql(u8, words.next() orelse return false, "test")) return false;
-        while (words.next()) |word| if (std.mem.eql(u8, word, "{entry}")) return true;
-        return false;
+        var has_entry = false;
+        while (words.next()) |text| switch (std.meta.stringToEnum(Word, text) orelse return false) {
+            .@"{entry}" => has_entry = true,
+            .@"-O" => if (!std.mem.eql(u8, words.next() orelse return false, "{optimize}")) return false,
+            .@"{test_filters}", .@"-O{optimize}", .@"-lc" => {},
+        };
+        return has_entry;
     }
 
     fn usesCompiler(options: *const Options) bool {
@@ -1335,7 +1342,7 @@ test "only a command that tests the entry alone gets declarations by default" {
     try testing.expectEqual(0, try t.call(&.{ "--dry-run", "--exec", "{zig} test -lc {entry}" }));
     try t.expectOutput(" scope=declaration ");
     // Such a step can test other modules, or run programs.
-    for ([_][]const u8{ "{zig} build test-{name}", "{zig} build test {entry}", "{zig} test src/all.zig", "./test {entry}" }) |exec| {
+    for ([_][]const u8{ "{zig} build test-{name}", "{zig} build test {entry}", "{zig} test src/all.zig", "./test {entry}", "{zig} test --test-filter {entry} src/all.zig", "{zig} test src/all.zig {entry}" }) |exec| {
         try testing.expectEqual(0, try t.call(&.{ "--dry-run", "--exec", exec }));
         try t.expectOutput(" scope=file why=unknown_command\n");
     }

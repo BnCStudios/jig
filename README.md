@@ -85,7 +85,7 @@ which part of the sources counts:
 - `file` - every byte of every file that the target imports or embeds
 
 `declaration` needs a target that is the root file of the one module whose tests
-the command runs. It is the default for `zig test` on that file. Any other `exec`
+the command runs. It is the default for a plain `zig test` on that file. Any other `exec`
 gets `file` unless you ask, because a build step can also test other modules, or
 run programs that are built from the same files. Line numbers that a test reads
 from a stack trace need `file` too.

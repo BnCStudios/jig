@@ -751,16 +751,17 @@ pub const Graph = struct {
             hasher.update(&node.digest);
             result.file_count += @intFromBool(node.kind.isHashed());
         }
-        graph.hashModules(&hasher);
+        graph.hashModules(&hasher, null);
         hasher.final(&result.digest);
         return result;
     }
 
-    /// Pointing a name at another reachable file changes what is compiled.
-    fn hashModules(graph: *const Graph, hasher: *Sha256) void {
+    /// Pointing a name at another reachable file changes what is compiled. Files
+    /// that `closure` embeds count too, which `seen` may leave out.
+    fn hashModules(graph: *const Graph, hasher: *Sha256, closure: ?*const decl_reach.Closure) void {
         for (graph.modules[0..graph.module_count]) |*module| {
             const node = module.node orelse continue;
-            if (!graph.seen[node]) continue;
+            if (!graph.seen[node] and (closure == null or !closure.?.files[node].whole)) continue;
             hashField(hasher, module.name.slice());
             hashField(hasher, graph.nodes[node].path());
         }
@@ -917,11 +918,10 @@ pub const Graph = struct {
         const entry = &graph.nodes[target.node];
         if (graph.granularity == .file) return .{ .granularity = .file, .reason = graph.wide_reason };
         if (entry.kind != .source) return .{ .granularity = .file, .reason = .no_source, .path = entry.path() };
-        const oom: Scope = .{ .granularity = .file, .reason = .out_of_memory };
         // An error in a file fails the compilation, even if only dead code
         // imports it.
         for (graph.collect(&.{target.node}, .imports)) |id| {
-            const reason: WideReason = switch (graph.readDecls(id) catch return oom) {
+            const reason: WideReason = switch (graph.readDecls(id) catch return graph.giveUpDecls()) {
                 .ok => continue,
                 .not_read => switch (graph.nodes[id].kind) {
                     .source => .too_large,
@@ -941,7 +941,7 @@ pub const Graph = struct {
             scope.external_path = graph.nodes[id].path();
             break;
         }
-        const closure = graph.runClosure(target.node, scope.external_path.len != 0) catch return oom;
+        const closure = graph.runClosure(target.node, scope.external_path.len != 0) catch return graph.giveUpDecls();
         var hasher: Sha256 = .init(.{});
         hashField(&hasher, digest_layout);
         hashField(&hasher, "declarations");
@@ -961,7 +961,7 @@ pub const Graph = struct {
             }
             scope.decl_total += graph.decls.?.declCount(id);
         }
-        graph.hashModules(&hasher);
+        graph.hashModules(&hasher, closure);
         // Embedded files are not imported, so this goes over all of them.
         for (graph.order[0..graph.node_count], 0..) |*id, i| id.* = @intCast(i);
         std.sort.heap(u32, graph.order[0..graph.node_count], @as([]const Node, graph.nodes), pathLessThan);
@@ -988,6 +988,14 @@ pub const Graph = struct {
         hasher.final(&item.digest);
         item.scope = scope;
         return null;
+    }
+
+    /// Out of memory, for this target and all later ones: a file may have been read
+    /// in part, and nothing that is found in the index counts after that.
+    fn giveUpDecls(graph: *Graph) Scope {
+        graph.granularity = .file;
+        graph.wide_reason = .out_of_memory;
+        return .{ .granularity = .file, .reason = .out_of_memory };
     }
 
     /// Parses what `readDecls` will need for the targets with the entries `roots`.
