@@ -10,7 +10,8 @@ pub const DEFAULT_MAX_AGENTS_BYTES: usize = 6144;
 pub const SNIFF_BYTES: usize = 8000;
 
 const attributes_line = "* text=auto eol=lf";
-const required_files = [_][]const u8{ "LICENSE", "SECURITY.md", ".gitattributes", ".githooks/pre-commit", ".githooks/pre-push" };
+const required_files = [_][]const u8{ "LICENSE", "SECURITY.md", ".gitattributes" } ++ required_hooks;
+const required_hooks = [_][]const u8{ ".githooks/pre-commit", ".githooks/pre-push" };
 const forbidden_dirs = [_][]const u8{ "docs/", ".ouroboros/" };
 /// Written for Windows, which may want CRLF in them.
 const crlf_extensions = [_][]const u8{ ".bat", ".cmd", ".ps1" };
@@ -141,6 +142,15 @@ pub const Checker = struct {
             } else false;
             if (!is_tracked) try self.add(.oss_baseline, path, null, "required file is missing or not tracked", .{});
         };
+        if (self.options.has_oss) for (required_hooks) |path| for (self.files) |file| {
+            if (!std.mem.eql(u8, file.path, path)) continue;
+            switch (file.mode) {
+                .regular, .executable => {},
+                // What it leads to is not checked, and can be outside the repo.
+                .link => try self.add(.hook_mode, path, null, "a symlink; a required hook has to be a regular file", .{}),
+                .submodule => try self.add(.hook_mode, path, null, "a submodule; a required hook has to be a regular file", .{}),
+            }
+        };
         if (!self.options.allow_docs) for (forbidden_dirs) |dir| {
             for (self.files) |file| {
                 if (!std.mem.startsWith(u8, file.path, dir)) continue;
@@ -266,6 +276,8 @@ pub const Checker = struct {
         var is_after_gap = true;
         var is_in_list = false;
         var is_definition_open = false;
+        // The last line ended with `](`.
+        var is_link_open = false;
         while (lines.next()) |raw| {
             const line = std.mem.trim(u8, raw, " \t\r");
             if (fence == null) {
@@ -273,6 +285,7 @@ pub const Checker = struct {
                 if (line.len == 0) {
                     is_after_gap = true;
                     is_definition_open = false;
+                    is_link_open = false;
                     continue;
                 }
                 if (is_indented and is_after_gap and !is_in_list) continue;
@@ -288,6 +301,7 @@ pub const Checker = struct {
             }
             if (run.len > 0) {
                 fence = run;
+                is_link_open = false;
                 continue;
             }
             if (is_definition_open) {
@@ -295,19 +309,29 @@ pub const Checker = struct {
                 if (destination(line)) |target| try self.checkLink(path, lines.number, target);
                 continue;
             }
-            if (definitionTarget(line)) |target| {
+            if (!is_link_open) if (definitionTarget(line)) |target| {
                 is_definition_open = target.len == 0;
                 try self.checkLink(path, lines.number, target);
                 continue;
-            }
+            };
+            const next_line = unquoted(lines.rest.peek() orelse "");
             var i: usize = 0;
+            if (is_link_open) {
+                is_link_open = false;
+                i = line.len - unquoted(line).len;
+                if (!isListItem(line)) if (linkTarget(line[i..], next_line)) |link| {
+                    try self.checkLink(path, lines.number, link.target);
+                    i += link.len;
+                };
+            }
             while (i < line.len) switch (line[i]) {
                 '\\' => i += 2,
                 '`' => i = endOfCode(line, i),
                 ']' => {
                     i += 1;
                     if (i < line.len and line[i] == '(') {
-                        const link = linkTarget(line[i + 1 ..]) orelse continue;
+                        is_link_open = i + 1 == line.len;
+                        const link = linkTarget(line[i + 1 ..], next_line) orelse continue;
                         try self.checkLink(path, lines.number, link.target);
                         i += 1 + link.len;
                     }
@@ -387,8 +411,14 @@ const Link = struct {
     len: usize,
 };
 
-/// The target at the start of `text`, which follows `](`. Null when it does not end.
-fn linkTarget(text: []const u8) ?Link {
+/// `line` without the space and the marks of a quote around it.
+fn unquoted(line: []const u8) []const u8 {
+    return std.mem.trimStart(u8, std.mem.trim(u8, line, " \t\r"), "> \t");
+}
+
+/// The target at the start of `text`, which follows `](` and goes to the end of its
+/// line. Null when it does not end, there or with a `)` or title in `next_line`.
+fn linkTarget(text: []const u8, next_line: []const u8) ?Link {
     const start = std.mem.findNone(u8, text, " \t") orelse return null;
     if (text[start] == '<') {
         const end = std.mem.findScalarPos(u8, text, start, '>') orelse return null;
@@ -403,7 +433,8 @@ fn linkTarget(text: []const u8) ?Link {
         ' ', '\t' => return .{ .target = text[start..i], .len = endOfTitle(text, i) },
         else => {},
     };
-    return null;
+    if (depth > 0 or next_line.len == 0 or std.mem.findScalar(u8, ")\"'(", next_line[0]) == null) return null;
+    return .{ .target = text[start..], .len = text.len };
 }
 
 /// Where the title at `start` ends, or `start` when there is none.
@@ -616,6 +647,17 @@ test "paths and modes are held to the baseline" {
         try testing.expectEqualStrings(want[1], have.path);
     }
 
+    var linked: Checker = try .init(fixture.arena.allocator(), &.{
+        .{ .path = ".gitattributes" },                      .{ .path = "LICENSE" },                                .{ .path = "SECURITY.md" },
+        .{ .path = ".githooks/pre-commit", .mode = .link }, .{ .path = ".githooks/pre-push", .mode = .submodule },
+    }, .{});
+    try linked.checkPaths();
+    try testing.expectEqual(2, linked.findings.items.len);
+    for ([_][]const u8{ "a symlink;", "a submodule;" }, linked.findings.items) |want, have| {
+        try testing.expectEqual(.hook_mode, have.rule);
+        try testing.expectStringStartsWith(have.message, want);
+    }
+
     // A directory of that name is no license.
     var nested: Checker = try .init(fixture.arena.allocator(), &.{.{ .path = "LICENSE/a" }}, .{});
     try nested.checkPaths();
@@ -698,6 +740,24 @@ test "relative links of the README have to lead somewhere" {
         \\  gone
         \\    [h](src "t") [i](gone)
     , .{});
+    // A target can be on the line after `](`, and what ends it on yet another one.
+    try fixture.expect(.readme_link, &.{ 2, 4, 7, 10, 12, 15 }, "README.md", "[a](\n" ++
+        "gone.md) and [b](\n" ++
+        "  src/a%20b.c \"t\") [c](\n" ++
+        "<gone too>\n" ++
+        ")\n" ++
+        "- [d](\n" ++
+        "    gone\n" ++
+        "  )\n" ++
+        "> [e](\n" ++
+        "> gone)\n" ++
+        "\n" ++
+        "[f](gone\n" ++
+        "'title') [g](src\n" ++
+        ") [h](\n" ++
+        "gone)\n", .{});
+    // An empty line, a list or a fence ends the paragraph, so these are no links.
+    try fixture.expect(.readme_link, &.{}, "README.md", "[a](\n\ngone)\n[b](\n- gone)\n[c](\n```\ngone)\n```\n`[d](`\ngone) [e](gone\nmore\n", .{});
     // Only the README at the root is read.
     try fixture.expect(.readme_link, &.{}, "src/README.md", "[a](gone.md)", .{});
 }

@@ -62,6 +62,10 @@ const repo_check_cli_name = "repo-check";
 
 pub const RepoCheckOptions = struct {
     step_name: []const u8 = "repo-check",
+    /// Read contents from the index, as a commit takes them. By default they come
+    /// from the working tree, so text that is staged but no longer there is not
+    /// seen. For a step that a pre-commit hook runs.
+    staged: bool = false,
     /// Ask for `LICENSE`, `SECURITY.md`, `.gitattributes` and hooks.
     oss: bool = true,
     /// Allow `docs/` and `.ouroboros/`.
@@ -82,7 +86,8 @@ pub const RepoCheckOptions = struct {
 };
 
 /// Adds a `repo-check` step to a project that depends on jig. It checks the files
-/// that git tracks by rules that hold for any language.
+/// that git tracks by rules that hold for any language, as they are in the working
+/// tree unless `options.staged` is set.
 /// `jig` is `b.dependency("jig", .{})`.
 pub fn addRepoCheck(b: *std.Build, jig: *std.Build.Dependency, options: RepoCheckOptions) *std.Build.Step.Run {
     return addRepoCheckStep(b, jig.artifact(repo_check_cli_name), options);
@@ -93,6 +98,7 @@ fn addRepoCheckStep(b: *std.Build, cli: *std.Build.Step.Compile, options: RepoCh
     run.setCwd(b.path("."));
     // It reads the whole repo, which the build system does not track.
     run.has_side_effects = true;
+    if (options.staged) run.addArg("--staged");
     if (!options.oss) run.addArg("--no-oss");
     if (options.allow_docs) run.addArg("--allow-docs");
     if (options.allow_dashes) run.addArg("--allow-dashes");

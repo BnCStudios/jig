@@ -18,6 +18,11 @@ const usage =
     \\hooks, files that every public repo needs, sizes, links, dashes and comments that
     \\announce a workaround. It works for any language.
     \\
+    \\Names and modes come from the index, and contents from the working tree. So by
+    \\default, text that is staged but no longer in the working tree is NOT seen. Use
+    \\--staged in a pre-commit hook.
+    \\
+    \\  --staged             read contents from the index too, as a commit takes them
     \\  --no-oss             do not ask for LICENSE, SECURITY.md, .gitattributes and hooks
     \\  --allow-docs         allow docs/ and .ouroboros/
     \\  --allow-dashes       allow en and em dashes
@@ -46,6 +51,7 @@ const Arguments = struct {
     denylist: ?[]const u8 = null,
     zig: []const u8 = "zig",
     has_fmt: bool = false,
+    is_staged: bool = false,
     is_help: bool = false,
     options: rules.Options = .{},
 
@@ -53,6 +59,7 @@ const Arguments = struct {
         var self: Arguments = .{};
         const flags = [_]struct { []const u8, *bool, bool }{
             .{ "--help", &self.is_help, true },
+            .{ "--staged", &self.is_staged, true },
             .{ "--no-oss", &self.options.has_oss, false },
             .{ "--allow-docs", &self.options.allow_docs, true },
             .{ "--allow-dashes", &self.options.allow_dashes, true },
@@ -125,6 +132,7 @@ pub fn main(init: std.process.Init) !u8 {
     };
     const report = repo_check.repo.checkRepo(init.gpa, init.io, arena, &.{
         .dir = arguments.dir orelse ".",
+        .is_staged = arguments.is_staged,
         .rules = options,
         .fmt_zig = if (arguments.has_fmt) arguments.zig else null,
         .environ = &environ,
@@ -162,7 +170,7 @@ test "options are parsed, and anything else is an error" {
     const full = try Arguments.parse(&.{
         "--no-oss",        "--allow-docs", "--allow-dashes", "--max-readme-bytes", "7",    "app",
         "--value-blind",   "--denylist",   "terms",          "--format",           "json", "--skip-zig",
-        "--check-zig-fmt", "--zig",        "zig2",           "--max-agents-bytes", "8",
+        "--check-zig-fmt", "--zig",        "zig2",           "--max-agents-bytes", "8",    "--staged",
     });
     try testing.expectEqualDeep(Arguments{
         .dir = "app",
@@ -170,6 +178,7 @@ test "options are parsed, and anything else is an error" {
         .denylist = "terms",
         .zig = "zig2",
         .has_fmt = true,
+        .is_staged = true,
         .options = .{ .has_oss = false, .allow_docs = true, .allow_dashes = true, .skip_zig = true, .max_readme_bytes = 7, .max_agents_bytes = 8, .is_value_blind = true },
     }, full);
 

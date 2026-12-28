@@ -705,6 +705,8 @@ As a library, these are `jig.edit` and `jig.codemode`.
 - `zig build test-govern` - only the tests of `jig govern` in several processes
 - `zig build test-codemode` - only the tests of `jig exec` and `jig mcp` as programs
 - `zig build eval-codemode` - measure what one script saves over single calls
+- `zig build repo-check` - hold the tracked files to rules for any language. It
+  reads them from the working tree; `repo-check --staged` reads what is staged
 - `zig build check-non-zig` - hold jig to Zig
 - `zig build prove-hints` - prove every built-in hint with the real compiler
 - `zig build check-static` - hold jig to its own static checks

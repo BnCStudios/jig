@@ -37,9 +37,12 @@ const Fixture = struct {
         for (repo.local_variables) |name| _ = self.environ.swapRemove(name);
         try self.tmp.dir.createDirPath(testing.io, "repo");
         self.root = try self.tmp.dir.realPathFileAlloc(testing.io, "repo", arena);
+        // A drive can have no owners of files, and then git wants to be told.
+        const safe = try arena.dupe(u8, self.root);
+        std.mem.replaceScalar(u8, safe, '\\', '/');
         // The settings of the user must not matter.
-        const settings = [_][2][]const u8{ .{ "core.autocrlf", "false" }, .{ "core.safecrlf", "false" }, .{ "core.fileMode", "false" } };
-        try self.environ.put("GIT_CONFIG_COUNT", "3");
+        const settings = [_][2][]const u8{ .{ "core.autocrlf", "false" }, .{ "core.safecrlf", "false" }, .{ "core.fileMode", "false" }, .{ "safe.directory", safe } };
+        try self.environ.put("GIT_CONFIG_COUNT", try arena.print("{d}", .{settings.len}));
         for (settings, 0..) |setting, i| {
             try self.environ.put(try arena.print("GIT_CONFIG_KEY_{d}", .{i}), setting[0]);
             try self.environ.put(try arena.print("GIT_CONFIG_VALUE_{d}", .{i}), setting[1]);
@@ -166,6 +169,59 @@ test "a hook has to be executable for git" {
     try f.expect(1, &.{}, ".githooks/pre-push: not executable; run git update-index --chmod=+x\nrepo-check: 7 files, 1 findings\n");
 }
 
+test "a required hook has to be a regular file for git" {
+    const f: *Fixture = try .init();
+    defer f.deinit();
+    const arena = f.arena.allocator();
+    const blob = std.mem.trim(u8, (try f.spawn(&.{ "git", "hash-object", "LICENSE" })).stdout, "\r\n");
+    for ([_][2][]const u8{ .{ "120000", "symlink" }, .{ "160000", "submodule" } }) |case| {
+        try f.git(&.{ "update-index", "--cacheinfo", try arena.print("{s},{s},.githooks/pre-push", .{ case[0], blob }) });
+        const wanted = try arena.print(".githooks/pre-push: a {s}; a required hook has to be a regular file\nrepo-check: 7 files, 1 findings\n", .{case[1]});
+        try f.expect(1, &.{}, wanted);
+        try f.expect(1, &.{"--staged"}, wanted);
+    }
+}
+
+test "what is staged is checked with --staged, whatever the working tree has" {
+    const f: *Fixture = try .init();
+    defer f.deinit();
+    try f.writeOutside("terms", "zebra\n");
+    const args = [_][]const u8{ "--denylist", "../terms", "--value-blind" };
+    const staged = args ++ .{"--staged"};
+    try f.write("src/main.py", "a = 1\nb = 'zebra'\n");
+    // Binary, and larger than what is searched for a zero byte.
+    const image: [20_000]u8 = @splat(0);
+    try f.write("logo.png", &image);
+    try f.write("empty", "");
+    try f.track();
+    // Removed from the working tree only, where the default looks.
+    try f.writeOutside("repo/src/main.py", "a = 1\n");
+    try f.expect(0, &args, "repo-check: 9 files, 0 findings\n");
+    try f.expect(1, &staged, "src/main.py:2: blocked term matched (value hidden)\nrepo-check: 9 files, 1 findings\n");
+    // And the other way round.
+    try f.git(&.{ "add", "src/main.py" });
+    try f.writeOutside("repo/src/main.py", "zebra\n");
+    try f.expect(1, &args, "src/main.py:1: blocked term matched (value hidden)\nrepo-check: 9 files, 1 findings\n");
+    try f.expect(0, &staged, "repo-check: 9 files, 0 findings\n");
+}
+
+test "an unmerged index gives no result with --staged" {
+    const f: *Fixture = try .init();
+    defer f.deinit();
+    const identity = [_][]const u8{ "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgSign=false" };
+    const commit = identity ++ .{ "commit", "-q", "--no-verify", "-a", "-m", "x" };
+    try f.git(&commit);
+    try f.git(&.{ "checkout", "-q", "-b", "other" });
+    try f.write("src/main.py", "a = 1\n");
+    try f.git(&commit);
+    try f.git(&.{ "checkout", "-q", "-b", "third", "HEAD~1" });
+    try f.write("src/main.py", "a = 2\n");
+    try f.git(&commit);
+    const merge = try f.spawn(&(.{"git"} ++ identity ++ .{ "merge", "-q", "other" }));
+    try testing.expectEqual(1, merge.code);
+    try f.expect(2, &.{"--staged"}, "");
+}
+
 test "README.md and AGENTS.md have a largest size" {
     const f: *Fixture = try .init();
     defer f.deinit();
@@ -267,10 +323,45 @@ test "a repo with a build.zig is held to more, unless that is turned off" {
     try f.expect(2, &.{ "--check-zig-fmt", "--zig", "./no-such-zig" }, "");
 }
 
+test "a source that does not parse is named, and not quoted when terms are hidden" {
+    const f: *Fixture = try .init();
+    defer f.deinit();
+    try f.writeOutside("terms", "zebra\n");
+    try f.write("build.zig", "const a = 1;\n");
+    try f.write("build.zig.zon", ".{ .name = .a, .minimum_zig_version = \"0.17.1\" }\n");
+    try f.write("src/bad.zig", "const a = \"zebra\" private private;\n");
+    try f.write("src/loose.zig", "const  a = 1;\n");
+    const open = [_][]const u8{ "--check-zig-fmt", "--zig", paths.zig };
+    const blind = open ++ .{ "--denylist", "../terms", "--value-blind" };
+    for ([_][]const []const u8{ &blind, &(blind ++ .{"--staged"}) }, 0..) |args, i| {
+        const result = try f.check(args);
+        try testing.expectEqual(1, result.code);
+        for ([_][]const u8{ "src/bad.zig: zig fmt failed (output hidden)\n", "src/loose.zig: not formatted; run zig fmt\n", "11 files, 3 findings\n" }) |line| {
+            errdefer std.debug.print("{d}: {s}\n", .{ i, result.stdout });
+            try testing.expect(std.mem.find(u8, result.stdout, line) != null);
+        }
+        for ([_][]const u8{ result.stdout, result.stderr }) |output| {
+            for ([_][]const u8{ "zebra", "private" }) |word| try testing.expectEqual(null, std.mem.find(u8, output, word));
+        }
+    }
+    for ([_][]const []const u8{ &open, &(open ++ .{"--staged"}) }) |args| {
+        const result = try f.check(args);
+        try testing.expectEqual(1, result.code);
+        try testing.expect(std.mem.find(u8, result.stdout, "private") != null);
+    }
+
+    // The staged source counts, not the one on disk.
+    try f.writeOutside("repo/src/bad.zig", "const a = 1;\n");
+    try f.writeOutside("repo/src/loose.zig", "const a = 1;\n");
+    try f.expect(0, &open, "repo-check: 11 files, 0 findings\n");
+    try testing.expectEqual(1, (try f.check(&(open ++ .{"--staged"}))).code);
+}
+
 test "without a repo there is no pass" {
     const f: *Fixture = try .init();
     defer f.deinit();
     try f.environ.put("GIT_CEILING_DIRECTORIES", std.fs.path.dirname(f.root).?);
-    try f.tmp.dir.deleteTree(testing.io, "repo/.git");
+    // Not deleted, since some drives refuse that for the read-only files in it.
+    try f.tmp.dir.rename("repo/.git", f.tmp.dir, "repo/no-git", testing.io);
     try f.expect(2, &.{}, "");
 }
