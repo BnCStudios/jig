@@ -1658,13 +1658,19 @@ pub fn openLoopDir(io: Io, root: Io.Dir) !Io.Dir {
 
 /// One lock file per live daemon, shared by all worktrees of a user.
 fn acquireSlot(io: Io) !Io.File {
+    // A mock daemon uses its own worktree, separate from live daemons.
+    if (builtin.is_test) return lockSlot(io, try Io.Dir.cwd().openDir(io, protocol.LOOP_DIR, .{}));
     var path_buffer: [64]u8 = undefined;
     const path = std.mem.print(&path_buffer, "/tmp/zloop-{d}", .{posix.system.getuid()}) catch unreachable;
     Io.Dir.createDirAbsolute(io, path, .fromMode(0o700)) catch |err| switch (err) {
         error.PathAlreadyExists => {},
         else => |e| return e,
     };
-    var dir = try Io.Dir.openDirAbsolute(io, path, .{});
+    return lockSlot(io, try Io.Dir.openDirAbsolute(io, path, .{}));
+}
+
+fn lockSlot(io: Io, slots: Io.Dir) !Io.File {
+    var dir = slots;
     defer dir.close(io);
     for (0..MAX_LIVE_DAEMONS) |i| {
         var name_buffer: [16]u8 = undefined;

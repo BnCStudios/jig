@@ -14,6 +14,7 @@ fetched by the first build that needs it.
 | `zbox` | builds without network or stray writes, and audits dependencies |
 | `jig wrap` | runs `zig`, and says next to its errors what to write instead |
 | `jig lane` | runs a command in a workspace of its own, and leaves a receipt |
+| `jig fleet` | checks SSH workers and runs batches with per-host limits and verified output |
 | `non-zig` | fails for files of other languages that the repo does not list with a reason |
 | `jig exec`, `jig mcp` | runs one script that searches, edits and checks a repo |
 
@@ -409,6 +410,73 @@ the number of arguments, never a value or an argument.
 
 A lane keeps things apart, and is no sandbox: the command has your permissions, and
 could look for the key. Git 2.31 or newer is needed.
+
+## jig fleet
+
+Check a set of SSH workers or run a batch and wait for every job.
+
+    jig fleet check --fleet fleet.zon [--json]
+    jig fleet run --fleet fleet.zon --batch batch.zon --out results [--json]
+
+Use SSH aliases that work without a password prompt. Workers need Python 3
+(`python3` on Linux and macOS, `python` on Windows) and an existing working
+directory. `check` compares the reported OS with `.linux`, `.macos` or
+`.windows` and reports whether `zig` and `git` are available.
+
+In `fleet.zon`, give each worker a name and a limit on simultaneous jobs
+(default 1, maximum 16). The controller runs at most 16 jobs at once.
+
+```zig
+.{
+    .targets = .{
+        .{
+            .name = "worker-a",
+            .ssh_host = "worker-a",
+            .os = .linux,
+            .tags = .{"build"},
+            .max_jobs = 2,
+            .remote_dir = "work",
+        },
+    },
+}
+```
+
+In `batch.zon`, choose one host by name or one matching worker by tag.
+Tag jobs go to the worker with the fewest jobs assigned per slot, with ties
+going to the first in fleet order. Each command is a program and its arguments.
+
+```zig
+.{
+    .jobs = .{
+        .{ .id = "version", .tag = "build", .mode = .command, .command = .{ "zig", "version" } },
+        .{
+            .id = "review",
+            .host = "worker-a",
+            .mode = .inline_review,
+            .command = .{"review-stdin"},
+            .prompt_file = "prompt.txt",
+            .inputs = .{"src/main.zig"},
+            .timeout_s = 600,
+            .idle_timeout_s = 120,
+        },
+    },
+}
+```
+
+Supply your own review program in place of `review-stdin`. It reads one JSON
+line such as `{"prompt":"Review this","inputs":[{"path":"src/main.zig","content":"..."}]}`.
+Files are UTF-8, relative to the batch, read before dispatch and sent only on
+stdin. Links and parent paths are refused. A bundle may be up to 4 MiB, all
+bundles together up to 64 MiB. No user namespaces or `bwrap` are needed.
+Only use trusted workers and batches. Commands have the SSH user's permissions.
+
+The defaults above allow 600 seconds total and 120 seconds without stdout or
+stderr. Either limit stops the job. Each stream is limited to 4 MiB. Use a new
+or empty output directory. It gets verified `<id>.stdout` and `<id>.stderr`
+files, including partial output on failure, and a batch-order `receipt.json`
+with statuses and SHA-256 digests. Progress goes to stderr. `--json` writes
+the checks or the receipt to stdout. Exit codes are 0 for success, 1 for any
+failed check or job, 2 for usage and 125 for setup or I/O errors.
 
 ## non-zig
 

@@ -17,6 +17,7 @@ const usage =
     \\usage: jig wrap [--config <file>] -- <zig args...>
     \\       jig wrap [--config <file>] --prove
     \\       jig lane <run|list|remove|reveal> ..., see jig lane --help
+    \\       jig fleet <check|run> ..., see jig fleet --help
     \\       jig version
     \\
     \\jig wrap runs the real zig with its exit code, stdout and stderr, and adds at
@@ -95,6 +96,7 @@ fn run(init: std.process.Init) !u8 {
         .environ = init.environ_map,
     });
     if (args.len > 0 and std.mem.eql(u8, args[0], "lane")) return jig.lane.cli.main(init.gpa, arena, init.io, init.environ_map, args[1..]);
+    if (args.len > 0 and std.mem.eql(u8, args[0], "fleet")) return jig.fleet.cli.main(init.gpa, arena, init.io, args[1..]);
     if (args.len > 0 and codemode.owns(args[0])) return codemode.run(init, args, jig.version);
     const command = parse(args) catch {
         std.debug.print("{s}\n{s}", .{ usage, codemode.usage });
