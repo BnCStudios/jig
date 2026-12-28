@@ -103,8 +103,19 @@ pub const Store = struct {
         };
     }
 
+    /// The only file that several processes can create at once. On macOS, that can
+    /// fail with `FileNotFound` for one of them, although the directory is there. An
+    /// exclusive create tells whether the file came from somebody else. If it did, it
+    /// stays, since nobody deletes it.
     fn openAdmission(self: *const Store) !Io.File {
-        return self.dir.createFile(self.io, admission_name, .{ .truncate = false, .read = true });
+        const io = self.io;
+        return self.dir.createFile(io, admission_name, .{ .truncate = false, .read = true }) catch |err| {
+            if (!builtin.os.tag.isDarwin() or err != error.FileNotFound) return err;
+            return self.dir.createFile(io, admission_name, .{ .exclusive = true, .read = true }) catch |again| switch (again) {
+                error.PathAlreadyExists => self.dir.openFile(io, admission_name, .{ .mode = .read_write }),
+                else => |e| return e,
+            };
+        };
     }
 
     /// Null when somebody else does not let go of it, for example because it was
