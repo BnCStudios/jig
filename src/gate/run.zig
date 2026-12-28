@@ -1,6 +1,7 @@
 //! Starts the compiler for the gates, with bounds on time and output.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Environ = std.process.Environ;
@@ -29,12 +30,18 @@ pub const Ended = struct {
     stderr: []const u8,
 };
 
-/// Runs a command to its end. After any error it is gone, but on
-/// `error.Timeout` and `error.StreamTooLong` a program that it started itself can
-/// still be running for a moment.
+/// Runs a command to its end, or ends it after an error such as `error.Timeout`
+/// or `error.StreamTooLong`. What happens to programs that it started itself:
+///
+/// Windows: they are in one job object with it, and end with it in every case, also
+///          when this process is killed.
+/// POSIX: they are not touched. Those of `zig build` can run on until they are done
+///        or notice that nobody reads their output. This does not wait for them.
 pub fn execute(arena: Allocator, io: Io, command: *const Command) !Ended {
     std.debug.assert(command.input.len <= 512);
     const deadline = (Io.Timeout{ .duration = command.timeout }).toDeadline(io);
+    const job: Job = try .init();
+    defer job.deinit();
     var child = try std.process.spawn(io, .{
         .argv = command.argv,
         .cwd = if (command.cwd) |path| .{ .path = path } else .inherit,
@@ -43,8 +50,11 @@ pub fn execute(arena: Allocator, io: Io, command: *const Command) !Ended {
         .stdout = .pipe,
         .stderr = .pipe,
         .create_no_window = true,
+        .start_suspended = Job.is_supported,
     });
+    // Also ends one that never got to run.
     defer child.kill(io);
+    try job.start(&child);
     if (child.stdin) |stdin| {
         // A command that ends at once does not read it, and its exit code says more.
         stdin.writeStreamingAll(io, command.input) catch {};
@@ -55,6 +65,10 @@ pub fn execute(arena: Allocator, io: Io, command: *const Command) !Ended {
     var readers: Io.File.MultiReader = undefined;
     readers.init(arena, io, buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
     defer readers.deinit();
+    // Before `deinit`, which on Windows waits for a pending read to end: only a
+    // pipe without writers does that. `kill` has to come after it, because it also
+    // closes the pipes.
+    errdefer job.terminate();
     while (readers.fill(RESERVE_BYTES, deadline)) |_| {
         for (0..2) |index| if (readers.reader(index).bufferedLen() > MAX_OUTPUT_BYTES) return error.StreamTooLong;
     } else |err| switch (err) {
@@ -65,6 +79,69 @@ pub fn execute(arena: Allocator, io: Io, command: *const Command) !Ended {
     const term = try child.wait(io);
     return .{ .term = term, .stdout = try readers.toOwnedSlice(0), .stderr = try readers.toOwnedSlice(1) };
 }
+
+/// Holds a command and everything it starts on Windows, and does nothing elsewhere.
+const Job = struct {
+    handle: if (is_supported) windows.HANDLE else void,
+
+    const is_supported = builtin.os.tag == .windows;
+    const windows = std.os.windows;
+
+    fn init() error{NoJobObject}!Job {
+        if (!is_supported) return .{ .handle = {} };
+        const job: Job = .{ .handle = api.CreateJobObjectW(null, null) orelse return error.NoJobObject };
+        errdefer job.deinit();
+        const limits: api.Limits = .{ .flags = api.KILL_ON_JOB_CLOSE };
+        if (!api.SetInformationJobObject(job.handle, api.EXTENDED_LIMITS, &limits, @sizeOf(api.Limits)).toBool()) return error.NoJobObject;
+        return job;
+    }
+
+    /// Ends whatever is left in it.
+    fn deinit(self: Job) void {
+        if (is_supported) windows.CloseHandle(self.handle);
+    }
+
+    /// Lets a suspended command run, once nothing it starts can get away.
+    fn start(self: Job, child: *const std.process.Child) error{ NoJobObject, NotResumed }!void {
+        if (!is_supported) return;
+        if (!api.AssignProcessToJobObject(self.handle, child.id.?).toBool()) return error.NoJobObject;
+        if (api.ResumeThread(child.thread_handle) == std.math.maxInt(u32)) return error.NotResumed;
+    }
+
+    fn terminate(self: Job) void {
+        if (is_supported) _ = api.TerminateJobObject(self.handle, 1);
+    }
+
+    const api = struct {
+        const KILL_ON_JOB_CLOSE: u32 = 0x2000;
+        /// `JobObjectExtendedLimitInformation`.
+        const EXTENDED_LIMITS: c_int = 9;
+
+        /// `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`.
+        const Limits = extern struct {
+            process_time: i64 = 0,
+            job_time: i64 = 0,
+            flags: u32 = 0,
+            min_working_set: usize = 0,
+            max_working_set: usize = 0,
+            active_processes: u32 = 0,
+            affinity: usize = 0,
+            priority: u32 = 0,
+            scheduling: u32 = 0,
+            io_counters: [6]u64 = @splat(0),
+            process_memory: usize = 0,
+            job_memory: usize = 0,
+            peak_process_memory: usize = 0,
+            peak_job_memory: usize = 0,
+        };
+
+        extern "kernel32" fn CreateJobObjectW(attributes: ?*anyopaque, name: ?[*:0]const u16) callconv(.winapi) ?windows.HANDLE;
+        extern "kernel32" fn SetInformationJobObject(job: windows.HANDLE, class: c_int, info: *const Limits, len: u32) callconv(.winapi) windows.BOOL;
+        extern "kernel32" fn AssignProcessToJobObject(job: windows.HANDLE, process: windows.HANDLE) callconv(.winapi) windows.BOOL;
+        extern "kernel32" fn TerminateJobObject(job: windows.HANDLE, exit_code: u32) callconv(.winapi) windows.BOOL;
+        extern "kernel32" fn ResumeThread(thread: windows.HANDLE) callconv(.winapi) u32;
+    };
+};
 
 /// The end of a long text, from the start of a line.
 pub fn tail(text: []const u8) []const u8 {
@@ -179,7 +256,7 @@ test "a compiler without an answer is broken, never a result" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const version = @import("builtin").zig_version_string;
+    const version = builtin.zig_version_string;
     var hello: [8 + version.len]u8 = @splat(0);
     hello[4] = version.len;
     hello[8..].* = version.*;

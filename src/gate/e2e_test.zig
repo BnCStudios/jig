@@ -1,11 +1,15 @@
 //! Runs the built `gate` around the real compiler, on projects made for it.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const testing = std.testing;
 const paths = @import("paths");
 
 const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+/// How long `gate` may take to end after a timeout. Enough for a slow machine, and
+/// far less than what it would wait for otherwise.
+const MAX_LATE_S: i64 = 60;
 
 /// Installs one program for a fixed target, so that the outputs are the same kind
 /// of file on every host. `-Dstamp` adds a file that a tool fills with random
@@ -109,6 +113,10 @@ const Fixture = struct {
     }
 };
 
+fn secondsSince(start: Io.Timestamp) i64 {
+    return @divFloor(start.durationTo(Io.Clock.awake.now(testing.io)).toMilliseconds(), 1000);
+}
+
 fn expectContains(text: []const u8, part: []const u8) !void {
     if (std.mem.find(u8, text, part) != null) return;
     std.debug.print("expected '{s}' in:\n{s}\n", .{ part, text });
@@ -192,8 +200,82 @@ test "no case passes when the control fails or the compiler gives no answer" {
         \\}
         \\
     );
+    const start = Io.Clock.awake.now(testing.io);
     const stopped = try f.run(2, "leak-control", &.{ "--timeout", "2", "--boundary", "slow", "--control", "endless.zig", "--case", "a", "endless.zig", "no such member" });
     try expectContains(stopped, "ERROR   control: the compiler was stopped after 2 s");
+    try testing.expect(secondsSince(start) < 2 + MAX_LATE_S);
+}
+
+/// Without `-Dtool`, it does nothing.
+const waiting_build_source =
+    \\const std = @import("std");
+    \\
+    \\pub fn build(b: *std.Build) void {
+    \\    const seconds = b.option([]const u8, "seconds", "") orelse "0";
+    \\    const run = b.addSystemCommand(&.{ b.option([]const u8, "tool", "") orelse return, seconds });
+    \\    run.setCwd(b.path("."));
+    \\    b.getInstallStep().dependOn(&run.step);
+    \\}
+    \\
+;
+/// Stays for some seconds, or until someone deletes the file that it makes.
+const waiting_tool_source =
+    \\const std = @import("std");
+    \\
+    \\pub fn main(init: std.process.Init) !void {
+    \\    const io = init.io;
+    \\    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    \\    const cwd = std.Io.Dir.cwd();
+    \\    try cwd.writeFile(io, .{ .sub_path = "started", .data = "" });
+    \\    for (0..10 * try std.fmt.parseInt(u32, args[1], 10)) |_| {
+    \\        cwd.access(io, "started", .{}) catch break;
+    \\        try io.sleep(.fromMilliseconds(100), .awake);
+    \\    }
+    \\    try cwd.writeFile(io, .{ .sub_path = "ended", .data = "" });
+    \\}
+    \\
+;
+
+test "a timeout does not wait for programs that the build started" {
+    const f: *Fixture = try .init();
+    defer f.deinit();
+    const arena = f.arena.allocator();
+    try f.write("build.zig", waiting_build_source);
+    try f.write("tool.zig", waiting_tool_source);
+    const tool = try std.fs.path.join(arena, &.{ f.root, if (builtin.os.tag == .windows) "tool.exe" else "tool" });
+    const built = try std.process.run(arena, testing.io, .{
+        .argv = &.{ paths.zig, "build-exe", "tool.zig", try arena.print("-femit-bin={s}", .{tool}) },
+        .cwd = .{ .path = f.root },
+        .environ_map = &f.environ,
+    });
+    errdefer std.debug.print("{s}\n", .{built.stderr});
+    try testing.expect(built.term.success());
+
+    // Two builds that only read the build script say how fast this machine is.
+    var start = Io.Clock.awake.now(testing.io);
+    try expectContains(try f.run(1, "repro-check", &.{ "--receipt", "receipt.json" }), "installs nothing");
+    const timeout = secondsSince(start) + 5;
+
+    start = Io.Clock.awake.now(testing.io);
+    const stopped = try f.run(2, "repro-check", &.{
+        "--receipt",                                                   "receipt.json",
+        "--timeout",                                                   try arena.print("{d}", .{timeout}),
+        "--",                                                          try arena.print("-Dtool={s}", .{tool}),
+        // Longer than this test accepts, but not forever.
+        try arena.print("-Dseconds={d}", .{timeout + 3 * MAX_LATE_S}),
+    });
+    const took = secondsSince(start);
+    try expectContains(stopped, "gate: Timeout");
+    try testing.expect(took >= timeout and took < timeout + MAX_LATE_S);
+    try f.expectNoReceipt();
+    // It got as far as the tool, which would still wait for its file to go.
+    try f.tmp.dir.deleteFile(testing.io, "started");
+    const has_ended = for (0..20) |_| {
+        if (f.tmp.dir.access(testing.io, "ended", .{})) |_| break true else |_| {}
+        try testing.io.sleep(.fromMilliseconds(100), .awake);
+    } else false;
+    // Elsewhere it may run on. The loop gives it time to end before its files go.
+    if (builtin.os.tag == .windows) try testing.expect(!has_ended);
 }
 
 const Receipt = struct {
@@ -222,7 +304,7 @@ test "a build that gives the same bytes gets a receipt, and one that does not lo
     try testing.expectEqual(null, std.mem.find(u8, text, f.root));
     const receipt = try std.json.parseFromSliceLeaky(Receipt, f.arena.allocator(), text, .{});
     try testing.expectEqualStrings("reproducible", receipt.verdict);
-    try testing.expectEqualStrings(@import("builtin").zig_version_string, receipt.compiler.version);
+    try testing.expectEqualStrings(builtin.zig_version_string, receipt.compiler.version);
     try testing.expectEqual(64, receipt.compiler.sha256.len);
     try testing.expectEqualStrings("x86_64-linux", receipt.target.?);
     try testing.expectEqualStrings("small", receipt.optimize.?);
