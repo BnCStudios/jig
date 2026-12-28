@@ -14,6 +14,7 @@ fetched by the first build that needs it.
 | `zbox` | builds without network or stray writes, and audits dependencies |
 | `jig wrap` | runs `zig`, and says next to its errors what to write instead |
 | `jig lane` | runs a command in a workspace of its own, and leaves a receipt |
+| `jig govern` | lets builds on one host wait until there are jobs and memory for them |
 | `non-zig` | fails for files of other languages that the repo does not list with a reason |
 | `jig exec`, `jig mcp` | runs one script that searches, edits and checks a repo |
 
@@ -410,6 +411,48 @@ the number of arguments, never a value or an argument.
 A lane keeps things apart, and is no sandbox: the command has your permissions, and
 could look for the key. Git 2.31 or newer is needed.
 
+## jig govern
+
+Several agents on one host start builds that know nothing of each other. Under
+`jig govern`, they wait until there are jobs and memory for them:
+
+    jig govern --jobs 2 --memory 4G -- jig lane run -- zig build -j2
+
+- `jig govern [--jobs N] [--memory SIZE] [--wait TIME] [--max-jobs N] [--keep-free SIZE] [--dir DIR] -- <cmd...>`
+- `jig govern status [--dir DIR]` - the limits, the available memory, and the pid,
+  jobs, memory and start of each command that runs or waits, but not what it is
+
+- **Limits** for everybody are in `govern.zon` in the directory below, such as
+  `.{ .jobs = 8, .keep_free = "4G" }`. Options can only make them stricter. Without
+  the file, `--max-jobs` is the number of processors and `--keep-free` is 1G for
+  commands with `--memory`. Where commands differ, the strictest limits of those that
+  run count.
+- **Jobs.** Without `--jobs`, a command gets all of them. It finds its number in
+  `JIG_GOVERN_JOBS` and has to keep to it: `-j` is never added, but a `zig build`
+  that lacks it gets a line on stderr.
+- **Memory.** A build has not allocated anything when it starts, so it counts with
+  what it reserved: `available - reserved and not used yet - request` has to stay
+  above the limit. What a build uses is measured on Linux only, where limits of
+  control groups count too. On macOS and Windows its whole reservation counts for as
+  long as it runs, which can let others wait longer than needed. When the available
+  memory is unknown, the command does not start.
+- **Order.** First come, first served. Nobody overtakes, so a large request is not
+  starved by small ones, and jobs can be idle while it waits.
+- **Exit code** is the one of the command. `125` means that it was not started: it
+  waited for longer than `--wait` (30 minutes unless you say otherwise), or asked for
+  more than there can ever be.
+- **Seats** are file locks, which the system releases however a process ends. Do not
+  delete the lock files while something runs. A daemon that a build leaves behind does
+  not keep the seat. When `jig govern` itself is killed, its command is ended: on Windows
+  with everything it started, elsewhere by SIGTERM, and SIGKILL five seconds later.
+- **Inside of another one**, `jig govern` runs at once on the grant of the outer one,
+  and fails when it asks for more. Several inside of one grant share it unchecked.
+- **Directory.** `--dir`, `JIG_GOVERN_DIR`, or `jig/govern/<host>` in the cache
+  directory of the user. It must not be shared between hosts. Other users of the host
+  are only noticed through the memory they use.
+
+It holds no command to its grant. `zbox build --memory` does that for memory.
+
 ## non-zig
 
 Keeps a repo in Zig. A file of another language fails the check unless
@@ -562,6 +605,7 @@ As a library, these are `jig.edit` and `jig.codemode`.
 - `zig build test-consumer` - build the example project that depends on jig
 - `zig build test-wrap` - only the tests of `jig wrap` around the real compiler
 - `zig build test-lane` - only the tests of `jig lane` in real git repositories
+- `zig build test-govern` - only the tests of `jig govern` in several processes
 - `zig build test-codemode` - only the tests of `jig exec` and `jig mcp` as programs
 - `zig build eval-codemode` - measure what one script saves over single calls
 - `zig build check-non-zig` - hold jig to Zig
