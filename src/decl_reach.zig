@@ -211,6 +211,9 @@ const File = struct {
     status: Status = .not_read,
     first_unit: u32 = 0,
     unit_count: u32 = 0,
+    /// The file as a container. The unit of the file also owns those in the types
+    /// and defaults of its fields.
+    container: u32 = none,
 };
 
 pub const Index = struct {
@@ -436,8 +439,10 @@ const Reader = struct {
                     if (index.containers.items.len == MAX_CONTAINERS) return error.TooLarge;
                     const id: u32 = @intCast(index.containers.items.len);
                     const unit = &index.units.items[owner.?.id];
+                    const is_file = r.innermostContainer() == null;
+                    if (is_file) index.files[r.file].container = id;
                     var added: Container = .{ .owner = owner.?.id, .use = container.use, .next_in_owner = unit.first_container };
-                    if (container.use == .reached and unit.kind != .file) {
+                    if (container.use == .reached and !is_file) {
                         if (r.isInit(owner.?.decl, scope.span)) {
                             added.is_alias = true;
                         } else if (!r.isBase(scope.span.last)) {
@@ -960,7 +965,7 @@ pub const Closure = struct {
         if (info.status != .ok) return;
         c.files[file].by_import = true;
         try c.reach(info.first_unit, .reached);
-        try c.useContainer(c.index.units.items[info.first_unit].first_container, use);
+        try c.useContainer(info.container, use);
     }
 
     /// Public declarations of an escaped container escape, too.

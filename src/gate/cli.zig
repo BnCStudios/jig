@@ -207,7 +207,7 @@ pub fn main(init: std.process.Init) !u8 {
         error.OutOfMemory => |e| return e,
         error.Usage => {
             // Whoever looks only at the file must not see an older pass.
-            if (receiptOf(own)) |path| gate.rebuild.dropReceipt(init.io, path) catch |drop| {
+            if (receiptOf(own)) |path| gate.rebuild.dropUnheld(init.io, path) catch |drop| {
                 std.debug.print("gate: cannot delete {s}: {t}\n", .{ path, drop });
             };
             std.debug.print("gate: {s}; see gate --help\n", .{parser.problem});
@@ -221,11 +221,20 @@ pub fn main(init: std.process.Init) !u8 {
     _ = environ.swapRemove("ZIG_PROGRESS");
     const code = run(arena, init.io, environ, &arguments, &stdout.interface) catch |err| {
         try stdout.interface.flush();
-        std.debug.print("gate: {t}\n", .{err});
+        std.debug.print("gate: {t}{s}\n", .{ err, explain(err) });
         return 2;
     };
     try stdout.interface.flush();
     return code;
+}
+
+fn explain(err: anyerror) []const u8 {
+    return switch (err) {
+        error.OtherCheckRuns => ": another check runs in the same --work, and the receipt was left alone",
+        error.WorkHoldsProject => ": the project is in jig-repro below --work, which the check would delete; name another --work",
+        error.WorkNotOwned => ": there is a jig-repro below --work that no check has made; delete it yourself, or name another --work",
+        else => "",
+    };
 }
 
 fn receiptOf(args: []const []const u8) ?[]const u8 {
@@ -261,23 +270,24 @@ fn reproCheck(
     arguments: *const ReproArguments,
     out: *Io.Writer,
 ) !u8 {
-    try gate.rebuild.dropReceipt(io, arguments.receipt);
-    const project = try Dir.cwd().realPathFileAlloc(io, arguments.project, arena);
-    const work = if (arguments.work) |path|
-        try std.fs.path.resolve(arena, &.{ try Dir.cwd().realPathFileAlloc(io, ".", arena), path })
-    else
-        try std.fs.path.join(arena, &.{ project, ".zig-cache", "gate" });
+    const project, var work = open(arena, io, arguments) catch |err| {
+        // The other check can have the same receipt, and then deals with it.
+        if (err != error.OtherCheckRuns) try gate.rebuild.dropUnheld(io, arguments.receipt);
+        return err;
+    };
+    // Held until the receipt is written.
+    defer work.close(io);
+    try work.dropReceipt(io, arguments.receipt);
     var project_dir = try Dir.cwd().openDir(io, project, .{});
     defer project_dir.close(io);
     const identity: compiler_ns.Request = .{ .zig = zig, .dir = project_dir, .environ = environ };
     const compiler = try compiler_ns.locate(arena, io, identity);
     const sha256 = try gate.rebuild.hashFile(arena, io, compiler.exe);
 
-    const result = try gate.rebuild.check(arena, io, &.{
+    const result = try gate.rebuild.check(arena, io, &work, &.{
         // The one that was hashed, not what `PATH` finds next time.
         .zig = compiler.exe,
         .project = project,
-        .work = work,
         .environ = environ,
         .target = arguments.target,
         .optimize = arguments.optimize,
@@ -290,7 +300,7 @@ fn reproCheck(
         .reproducible => |artifacts| {
             const after = try compiler_ns.locate(arena, io, identity);
             if (!compiler.eql(&after)) return error.CompilerChanged;
-            try gate.rebuild.writeReceipt(arena, io, arguments.receipt, &.{
+            try work.writeReceipt(arena, io, arguments.receipt, &.{
                 .compiler = .{ .version = compiler.version, .sha256 = sha256 },
                 .host = @tagName(builtin.target.cpu.arch) ++ "-" ++ @tagName(builtin.target.os.tag),
                 .target = arguments.target,
@@ -311,6 +321,16 @@ fn reproCheck(
         .build_failed => |failure| try out.print("repro-check: FAILED, the {t} build failed ({f})\n{s}", .{ failure.build, failure.term, failure.said }),
     }
     return 1;
+}
+
+/// The project and the directory to work in.
+fn open(arena: Allocator, io: Io, arguments: *const ReproArguments) !struct { []const u8, gate.rebuild.Work } {
+    const project = try Dir.cwd().realPathFileAlloc(io, arguments.project, arena);
+    const work = if (arguments.work) |path|
+        try std.fs.path.resolve(arena, &.{ try Dir.cwd().realPathFileAlloc(io, ".", arena), path })
+    else
+        try std.fs.path.join(arena, &.{ project, ".zig-cache", "gate" });
+    return .{ project, try .open(io, work) };
 }
 
 test {
@@ -355,6 +375,7 @@ test "arguments that prove nothing are a usage error" {
         .{ &.{"repro-check"}, "--receipt" },
         .{ &.{ "repro-check", "--receipt", "r", "--paths", "other" }, "'other'" },
         .{ &.{ "repro-check", "--receipt", "r", "--", "--cache-dir", "x" }, "cannot be passed on" },
+        .{ &.{ "repro-check", "--receipt", "r", "--global-cache", "fresh", "--", "--pkg-dir", "x" }, "cannot be passed on" },
     }) |row| {
         var parser: Parser = .{ .arena = arena_state.allocator(), .args = row[0] };
         try testing.expectError(error.Usage, parser.parse());

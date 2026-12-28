@@ -40,7 +40,8 @@ pub const GlobalCache = enum {
     /// Both builds use the global cache of the user. It holds `compiler_rt`, libc
     /// and packages, and these are not built twice.
     shared,
-    /// Each build has an empty one, and builds or fetches everything again.
+    /// Each build has an empty one and an empty package directory, and builds or
+    /// fetches everything again. `zig-pkg` of the project is not used.
     fresh,
 };
 
@@ -109,7 +110,9 @@ pub fn refuseArg(arg: []const u8) ?[]const u8 {
         .{ "--prefix", own },
         .{ "--cache-dir", own },
         .{ "--global-cache-dir", "use --global-cache" },
-        .{ "--zig-lib-dir", "the receipt could not name the compiler" },
+        .{ "--pkg-dir", "use --global-cache" },
+        // Also `--zig-lib=`.
+        .{ "--zig-lib", "the receipt could not name the compiler" },
         .{ "--build-file", "use --project" },
         .{ "--watch", "it never ends" },
         .{ "--webui", "it never ends" },
@@ -250,7 +253,7 @@ test "arguments are told apart by their borders, and none is null" {
 }
 
 test "arguments that would undo the check are refused" {
-    for ([_][]const u8{ "-p", "-pout", "--prefix", "--prefix-exe-dir", "--cache-dir", "--cache-dir=x", "--global-cache-dir", "--watch", "--release=fast", "-Dtarget=native", "-Doptimize=safe", "--zig-lib-dir", "--" }) |arg| {
+    for ([_][]const u8{ "-p", "-pout", "--prefix", "--prefix-exe-dir", "--cache-dir", "--cache-dir=x", "--global-cache-dir", "--pkg-dir", "--pkg-dir=x", "--zig-lib=x", "--watch", "--release=fast", "-Dtarget=native", "-Doptimize=safe", "--zig-lib-dir", "--" }) |arg| {
         try testing.expect(refuseArg(arg) != null);
     }
     for ([_][]const u8{ "install", "-Dcpu=baseline", "-j2", "-Dstrip", "--summary" }) |arg| try testing.expectEqual(null, refuseArg(arg));

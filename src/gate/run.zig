@@ -185,7 +185,8 @@ fn arguments(arena: Allocator, zig: []const u8, boundary: *const leak.Boundary, 
     return argv.items;
 }
 
-/// A compiler that crashed is never believed, whatever it said before.
+/// A compiler that crashed or failed is never believed, whatever it said before. With
+/// `--listen=-`, the exit code is 0 also after errors, which are part of the answer.
 fn judge(arena: Allocator, ended: *const Ended) Allocator.Error!leak.Attempt {
     const said = tail(ended.stderr);
     if (ended.term != .exited) return .{ .broken = try arena.print("the compiler crashed or was killed ({f})\n{s}", .{ ended.term, said }) };
@@ -195,8 +196,8 @@ fn judge(arena: Allocator, ended: *const Ended) Allocator.Error!leak.Attempt {
         error.Truncated, error.TooManyErrors => return .{ .broken = try arena.print("the answer of the compiler cannot be read: {t}\n{s}", .{ err, said }) },
     };
     if (!reply.is_complete) return .{ .broken = try arena.print("the compiler ended without an answer ({f})\n{s}", .{ ended.term, said }) };
+    if (!ended.term.success()) return .{ .broken = try arena.print("the compiler answered and then failed ({f})\n{s}", .{ ended.term, said }) };
     if (reply.errors.len > 0) return .{ .errors = reply.errors };
-    if (!ended.term.success()) return .{ .broken = try arena.print("the compiler reports no error, but {f}\n{s}", .{ ended.term, said }) };
     return .compiled;
 }
 
@@ -270,6 +271,26 @@ test "a compiler without an answer is broken, never a result" {
         .{ .term = .{ .exited = 0 }, .stdout = &hello, .stderr = "" },
         .{ .term = .{ .exited = 0 }, .stdout = "junk", .stderr = "" },
     }) |ended| try testing.expect(try judge(arena, &ended) == .broken);
+}
+
+test "errors count only from a compiler that ended well" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var wip: std.zig.ErrorBundle.Wip = try .init(arena);
+    try wip.addRootErrorMessage(.{ .msg = try wip.addString("has no member named 'AT'") });
+    const bundle = try wip.toOwnedBundle("");
+    var out: Io.Writer.Allocating = .init(arena);
+    var in: Io.Reader = .fixed("");
+    var server: std.zig.Server = .{ .in = &in, .out = &out.writer };
+    try server.serveStringMessage(.zig_version, builtin.zig_version_string);
+    try server.serveErrorBundle(.error_bundle, bundle);
+    var ended: Ended = .{ .term = .{ .exited = 0 }, .stdout = out.written(), .stderr = "" };
+    try testing.expectEqualStrings("has no member named 'AT'", (try judge(arena, &ended)).errors[0].text);
+    for ([_]u8{ 1, 3, 255 }) |code| {
+        ended.term = .{ .exited = code };
+        try testing.expect(try judge(arena, &ended) == .broken);
+    }
 }
 
 test "the end of a long text starts with a line" {
