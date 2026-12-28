@@ -171,8 +171,12 @@ fn syncTool(ctx: *const Context, data: Io.Dir, root: []const u8, tool: *const To
         try build(ctx, staging, tool, artifact);
     }
     try data.createDirPath(io, std.fs.path.dirnamePosix(entry).?);
-    rename(ctx, data, entry, staging_name ++ "/old") catch |err| if (err != error.FileNotFound) return err;
-    try rename(ctx, data, staging_name ++ "/tree", entry);
+    const had_old = if (rename(ctx, data, entry, staging_name ++ "/old")) |_| true else |err| if (err == error.FileNotFound) false else return err;
+    rename(ctx, data, staging_name ++ "/tree", entry) catch |err| {
+        // Restore the previous installation before deferred staging cleanup deletes it.
+        if (had_old) rename(ctx, data, staging_name ++ "/old", entry) catch {};
+        return err;
+    };
     try ctx.say("{s} {s}: installed", .{ tool.name, tool.version });
 }
 
@@ -489,9 +493,12 @@ fn checkEntry(ctx: *const Context, entry: []const u8, tool: *const Tool, artifac
             if (std.mem.eql(u8, file.path, bin)) break true;
         } else false;
         // Below a link to a directory, it has another path in the receipt.
-        if (!is_known) dir.access(io, try ctx.arena.print("files/{s}", .{bin}), .{}) catch {
-            try findings.add("{s}: receipt does not have {s}", .{ label, bin });
-        };
+        if (!is_known) {
+            const stat: ?Io.File.Stat = dir.statFile(io, try ctx.arena.print("files/{s}", .{bin}), .{}) catch null;
+            if (stat == null or stat.?.kind != .file) {
+                try findings.add("{s}: receipt does not have {s}", .{ label, bin });
+            }
+        }
     }
     var files = dir.openDir(io, "files", .{}) catch |err| return findings.add("{s}: cannot open its files: {t}", .{ label, err });
     defer files.close(io);
@@ -888,6 +895,18 @@ test "programs and launchers that cannot be executed are found and repaired" {
     try f.sync("data");
     try f.expectLog("replaced");
     for ([_]Depth{ .launchers, .contents }) |depth| try f.expectFindings(depth, &.{});
+}
+
+test "a directory is not accepted as a program" {
+    const f: *Fixture = try .init();
+    defer f.deinit();
+    try f.sync("data");
+    try f.tmp.dir.createDirPath(testing.io, try f.entry("files/subdir"));
+    f.artifacts[0].bin = &.{ "tool", "subdir" };
+    var findings: Findings = .{ .arena = f.arena.allocator() };
+    try checkEntry(&f.ctx, try nativeJoin(f.arena.allocator(), &.{ f.root, "data", try entryPath(f.arena.allocator(), &f.tools[0], &f.artifacts[0]) }), &f.tools[0], &f.artifacts[0], &findings);
+    try testing.expectEqual(@as(usize, 1), findings.items.items.len);
+    try testing.expect(std.mem.find(u8, findings.items.items[0], "receipt does not have subdir") != null);
 }
 
 test "a URL is shown without its secrets" {
