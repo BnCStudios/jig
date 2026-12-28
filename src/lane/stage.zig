@@ -169,6 +169,90 @@ pub fn copy(arena: Allocator, io: Io, from: []const u8, to: Io.Dir, item: *const
     return digest;
 }
 
+/// Whether a path that somebody else sent stays below the directory it is for.
+pub fn isBelow(sub_path: []const u8) bool {
+    if (sub_path.len == 0 or std.mem.findAny(u8, sub_path, "\\:\x00") != null) return false;
+    var parts = std.mem.splitScalar(u8, sub_path, '/');
+    return while (parts.next()) |part| {
+        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) break false;
+    } else true;
+}
+
+/// Files from somewhere else, until all of them have arrived as they should be. They
+/// are in a directory next to the workspace, under their numbers.
+pub const Incoming = struct {
+    io: Io,
+    dir: Io.Dir,
+
+    /// The file with this number. The caller closes it before `commit`.
+    pub fn create(self: Incoming, index: usize, mode: u32) !Io.File {
+        var buffer: [NAME_BYTES]u8 = undefined;
+        const permissions: Io.File.Permissions = if (builtin.os.tag == .windows) .default_file else .fromMode(@intCast(mode & 0o777 | 0o600));
+        return self.dir.createFile(self.io, nameOf(&buffer, index), .{ .exclusive = true, .permissions = permissions });
+    }
+
+    /// Moves the files to their paths below `work`, each in one step and in place of
+    /// one that is there. What can go wrong is found out before the first one moves,
+    /// so an error for a path leaves every file as it was.
+    pub fn commit(self: Incoming, work: Io.Dir, sub_paths: []const []const u8) !void {
+        const io = self.io;
+        // All directories come first: one of them can be where another file goes.
+        for (sub_paths) |sub_path| {
+            const slot: Slot = try .open(io, work, sub_path);
+            slot.close(io);
+        }
+        for (sub_paths) |sub_path| {
+            const slot: Slot = try .open(io, work, sub_path);
+            defer slot.close(io);
+            try slot.expectUsable(io);
+        }
+        var buffer: [NAME_BYTES]u8 = undefined;
+        for (sub_paths, 0..) |sub_path, index| {
+            const slot: Slot = try .open(io, work, sub_path);
+            defer slot.close(io);
+            try self.dir.rename(nameOf(&buffer, index), slot.dir, slot.name, io);
+        }
+    }
+
+    const NAME_BYTES = 20;
+
+    fn nameOf(buffer: *[NAME_BYTES]u8, index: usize) []const u8 {
+        return std.fmt.bufPrint(buffer, "{d}", .{index}) catch unreachable;
+    }
+};
+
+/// Where a file below a workspace goes.
+const Slot = struct {
+    work: Io.Dir,
+    dir: Io.Dir,
+    name: []const u8,
+
+    /// Makes the directories on the way. Goes down one at a time, so that no link in
+    /// the workspace leads out of it.
+    fn open(io: Io, work: Io.Dir, sub_path: []const u8) !Slot {
+        if (!isBelow(sub_path)) return error.UnsafePath;
+        var self: Slot = .{ .work = work, .dir = work, .name = sub_path };
+        errdefer self.close(io);
+        while (std.mem.findScalar(u8, self.name, '/')) |end| : (self.name = self.name[end + 1 ..]) {
+            self.dir.createDir(io, self.name[0..end], .default_dir) catch |err| if (err != error.PathAlreadyExists) return err;
+            const next = try self.dir.openDir(io, self.name[0..end], .{ .follow_symlinks = false });
+            self.close(io);
+            self.dir = next;
+        }
+        return self;
+    }
+
+    fn close(self: *const Slot, io: Io) void {
+        if (self.dir.handle != self.work.handle) self.dir.close(io);
+    }
+
+    fn expectUsable(self: *const Slot, io: Io) !void {
+        try self.dir.access(io, ".", .{ .write = true, .execute = true });
+        const stat = self.dir.statFile(io, self.name, .{ .follow_symlinks = false }) catch |err| return if (err == error.FileNotFound) {} else err;
+        if (stat.kind == .directory) return error.IsDir;
+    }
+};
+
 /// Reads all of `input`, writes it to `output` if there is one, and returns the
 /// digest of exactly those bytes.
 fn pass(arena: Allocator, io: Io, input: Io.File, output: ?Io.File) ![]const u8 {
@@ -373,4 +457,64 @@ test "links and directories are not copied" {
         try testing.expectError(error.IsLink, copy(arena, io, root, work, &.{ .source = absolute, .staged = "a" }));
     }
     _ = try copy(arena, io, root, work, &.{ .source = try path.join(arena, &.{ root, "real", "a" }), .staged = "a" });
+}
+
+test "a path from somewhere else stays below the workspace, also behind a link" {
+    for ([_][]const u8{ "a", "a/b.zig", "a..b", ".hidden" }) |good| try testing.expect(isBelow(good));
+    for ([_][]const u8{ "", "/etc/passwd", "../escape", "a/../../b", "a/..", "./a", "a//b", "a/", "a\\..\\b", "C:/a", "a\x00b" }) |bad| try testing.expect(!isBelow(bad));
+
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/kept", .data = "kept" });
+    try tmp.dir.createDirPath(io, "work");
+    var work = try tmp.dir.openDir(io, "work", .{});
+    defer work.close(io);
+    try testing.expectError(error.UnsafePath, put(tmp.dir, work, &.{"../escape"}));
+    try put(tmp.dir, work, &.{"a/b/c"});
+    if (builtin.os.tag != .windows) try testing.expect((try work.statFile(io, "a/b/c", .{})).permissions.toMode() & 0o100 != 0);
+
+    work.symLink(io, "../outside", "dir", .{ .is_directory = true }) catch return error.SkipZigTest;
+    work.symLink(io, "../outside/kept", "file", .{}) catch return error.SkipZigTest;
+    if (put(tmp.dir, work, &.{"dir/new"})) |_| return error.TestUnexpectedResult else |_| {}
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "outside/new", .{}));
+    // The link is replaced, and not what it leads to.
+    try put(tmp.dir, work, &.{"file"});
+    var buffer: [8]u8 = undefined;
+    try testing.expectEqualStrings("kept", try tmp.dir.readFile(io, "outside/kept", &buffer));
+    try testing.expectEqualStrings("new", try work.readFile(io, "file", &buffer));
+}
+
+/// Has one new file arrive for each path.
+fn put(parent: Io.Dir, work: Io.Dir, sub_paths: []const []const u8) !void {
+    const io = testing.io;
+    var dir = try parent.createDirPathOpen(io, "incoming", .{});
+    defer parent.deleteTree(io, "incoming") catch {};
+    defer dir.close(io);
+    const incoming: Incoming = .{ .io = io, .dir = dir };
+    for (0..sub_paths.len) |index| {
+        const file = try incoming.create(index, 0o755);
+        defer file.close(io);
+        try file.writeStreamingAll(io, "new");
+    }
+    try incoming.commit(work, sub_paths);
+}
+
+test "a path that cannot be used leaves all files as they were" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var work = try tmp.dir.createDirPathOpen(io, "work", .{});
+    defer work.close(io);
+    try work.writeFile(io, .{ .sub_path = "a", .data = "old" });
+    try work.createDirPath(io, "dir");
+    var buffer: [8]u8 = undefined;
+    // A directory that is there, a file as a directory, and one that is both.
+    for ([_][]const []const u8{ &.{ "a", "dir" }, &.{ "a", "a/b" }, &.{ "a", "b/c", "b" }, &.{ "a", "../b" } }) |sub_paths| {
+        if (put(tmp.dir, work, sub_paths)) |_| return error.TestUnexpectedResult else |_| {}
+        try testing.expectEqualStrings("old", try work.readFile(io, "a", &buffer));
+    }
+    try put(tmp.dir, work, &.{ "a", "dir/b" });
+    for ([_][]const u8{ "a", "dir/b" }) |sub_path| try testing.expectEqualStrings("new", try work.readFile(io, sub_path, &buffer));
 }

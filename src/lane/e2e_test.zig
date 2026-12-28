@@ -15,7 +15,7 @@ const isInside = jig.lane.place.isInside;
 const MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 const io = testing.io;
 
-const Fixture = struct {
+pub const Fixture = struct {
     arena_state: std.heap.ArenaAllocator,
     arena: Allocator,
     /// Everything of this test, outside of any git repository.
@@ -28,7 +28,7 @@ const Fixture = struct {
     probe: []const u8,
     environ: std.process.Environ.Map,
 
-    fn init() !*Fixture {
+    pub fn init() !*Fixture {
         const self = try testing.allocator.create(Fixture);
         errdefer testing.allocator.destroy(self);
         self.arena_state = .init(testing.allocator);
@@ -38,10 +38,12 @@ const Fixture = struct {
         const cwd = Io.Dir.cwd();
         self.jig = try cwd.realPathFileAlloc(io, paths.jig, arena);
         self.probe = try cwd.realPathFileAlloc(io, paths.probe, arena);
+        self.environ = try testing.environ.createMap(arena);
 
         // The cache of the build is inside of the checkout of jig itself, where
-        // files cannot be staged.
-        var outside: []const u8 = try cwd.realPathFileAlloc(io, ".", arena);
+        // files cannot be staged. A directory in memory is much faster, as receipts
+        // are synced to the disk.
+        var outside: []const u8 = try cwd.realPathFileAlloc(io, self.environ.get("TMPDIR") orelse ".", arena);
         while (try jig.lane.place.checkoutOf(arena, io, outside)) |top| outside = path.dirname(top) orelse return error.SkipZigTest;
         var random: [8]u8 = undefined;
         io.random(&random);
@@ -54,8 +56,7 @@ const Fixture = struct {
         self.app = try path.join(arena, &.{ self.root, "app" });
         self.lanes = try path.join(arena, &.{ self.root, ".jig-lanes", "app" });
 
-        self.environ = try testing.environ.createMap(arena);
-        for ([_][]const u8{ "JIG_REAL_ZIG", "JIG_WRAP_CONFIG", "JIG_WRAP_QUIET", "JIG_WRAP_CHAIN", "ZIG_PROGRESS" }) |name| _ = self.environ.swapRemove(name);
+        for ([_][]const u8{ "JIG_REAL_ZIG", "JIG_WRAP_CONFIG", "JIG_WRAP_QUIET", "JIG_WRAP_CHAIN", "JIG_TARGETS", "ZIG_PROGRESS" }) |name| _ = self.environ.swapRemove(name);
         for (jig.lane.git.local_variables) |name| _ = self.environ.swapRemove(name);
         // The real compiler, and the program that shims and commands start.
         const rest = self.environ.get("PATH") orelse "";
@@ -67,32 +68,32 @@ const Fixture = struct {
         return self;
     }
 
-    fn deinit(self: *Fixture) void {
+    pub fn deinit(self: *Fixture) void {
         Io.Dir.cwd().deleteTree(io, self.root) catch |err| std.debug.print("{s} is left behind: {t}\n", .{ self.root, err });
         self.arena_state.deinit();
         testing.allocator.destroy(self);
     }
 
-    fn at(self: *Fixture, sub_path: []const u8) ![]const u8 {
+    pub fn at(self: *Fixture, sub_path: []const u8) ![]const u8 {
         return path.join(self.arena, &.{ self.root, sub_path });
     }
 
-    fn write(self: *Fixture, sub_path: []const u8, data: []const u8) !void {
+    pub fn write(self: *Fixture, sub_path: []const u8, data: []const u8) !void {
         const file = try self.at(sub_path);
         try Io.Dir.cwd().createDirPath(io, path.dirname(file).?);
         try Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = data });
     }
 
-    fn read(self: *Fixture, file: []const u8) ![]const u8 {
+    pub fn read(self: *Fixture, file: []const u8) ![]const u8 {
         return Io.Dir.cwd().readFileAlloc(io, file, self.arena, .limited(MAX_OUTPUT_BYTES));
     }
 
     /// Profiles go where `jig.zon` has them.
-    fn profiles(self: *Fixture, text: []const u8) !void {
+    pub fn profiles(self: *Fixture, text: []const u8) !void {
         try self.write("app/jig.zon", try self.arena.print(".{{ .lane = .{{ .profiles = .{{ {s} }} }} }}\n", .{text}));
     }
 
-    fn runIn(self: *Fixture, dir: []const u8, argv: []const []const u8) !std.process.RunResult {
+    pub fn runIn(self: *Fixture, dir: []const u8, argv: []const []const u8) !std.process.RunResult {
         return std.process.run(self.arena, io, .{
             .argv = argv,
             .cwd = .{ .path = dir },
@@ -102,7 +103,7 @@ const Fixture = struct {
         });
     }
 
-    fn git(self: *Fixture, dir: []const u8, args: []const []const u8) ![]const u8 {
+    pub fn git(self: *Fixture, dir: []const u8, args: []const []const u8) ![]const u8 {
         const identity = [_][]const u8{ "git", "-c", "user.name=t", "-c", "user.email=t@localhost", "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false" };
         const result = self.runIn(dir, try std.mem.concat(self.arena, []const u8, &.{ &identity, args })) catch |err| switch (err) {
             error.FileNotFound => return error.SkipZigTest,
@@ -117,30 +118,30 @@ const Fixture = struct {
         _ = try self.git(dir, &.{ "commit", "-q", "-m", message });
     }
 
-    fn lane(self: *Fixture, args: []const []const u8) !std.process.RunResult {
+    pub fn lane(self: *Fixture, args: []const []const u8) !std.process.RunResult {
         return self.runIn(self.app, try std.mem.concat(self.arena, []const u8, &.{ &.{ self.jig, "lane" }, args }));
     }
 
     /// `jig lane run --name <name> <options> -- <probe> <command>`.
-    fn run(self: *Fixture, name: []const u8, options: []const []const u8, command: []const []const u8) !std.process.RunResult {
+    pub fn run(self: *Fixture, name: []const u8, options: []const []const u8, command: []const []const u8) !std.process.RunResult {
         return self.lane(try std.mem.concat(self.arena, []const u8, &.{ &.{ "run", "--name", name }, options, &.{ "--", self.probe }, command }));
     }
 
-    fn receipt(self: *Fixture, name: []const u8) !Receipt {
+    pub fn receipt(self: *Fixture, name: []const u8) !Receipt {
         return Receipt.parse(self.arena, try self.read(try path.join(self.arena, &.{ self.lanes, name, "receipt.json" })));
     }
 
-    fn exists(self: *Fixture, sub_path: []const u8) !bool {
+    pub fn exists(self: *Fixture, sub_path: []const u8) !bool {
         return jig.lane.place.exists(io, try self.at(sub_path));
     }
 };
 
-fn expectExit(code: u8, result: std.process.RunResult) !void {
+pub fn expectExit(code: u8, result: std.process.RunResult) !void {
     errdefer std.debug.print("{f}\nstdout:\n{s}\nstderr:\n{s}\n", .{ result.term, result.stdout, result.stderr });
     try testing.expectEqual(std.process.Child.Term{ .exited = code }, result.term);
 }
 
-fn expectIn(text: []const u8, wanted: []const u8) !void {
+pub fn expectIn(text: []const u8, wanted: []const u8) !void {
     errdefer std.debug.print("wanted: {s}\nin:\n{s}\n", .{ wanted, text });
     try testing.expect(std.mem.find(u8, text, wanted) != null);
 }
@@ -881,22 +882,78 @@ test "the end of the command by a signal is passed on and written down" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const fixture: *Fixture = try .init();
     defer fixture.deinit();
-    var child = try std.process.spawn(io, .{
-        .argv = &.{ fixture.jig, "lane", "run", "--name", "a", "--", fixture.probe, "wait" },
-        .cwd = .{ .path = fixture.app },
-        .environ_map = &fixture.environ,
-        .stdin = .pipe,
-        .stdout = .pipe,
-        .stderr = .ignore,
-    });
-    defer child.kill(io);
-    var buffer: [16]u8 = undefined;
-    var reader = child.stdout.?.readerStreaming(io, &buffer);
-    try testing.expectEqualStrings("ready\n", try reader.interface.takeDelimiterInclusive('\n'));
-    try std.posix.kill(child.id.?, .TERM);
-    try testing.expectEqual(std.process.Child.Term{ .signal = .TERM }, try child.wait(io));
-    const receipt = try fixture.receipt("a");
-    try testing.expectEqual(.finished, receipt.state);
-    try testing.expectEqual(null, receipt.exit_code);
-    try testing.expectEqualStrings("TERM", receipt.command.signal.?);
+    for ([_][]const []const u8{ &.{}, &.{ "--timeout", "60" } }, [_][]const u8{ "a", "b" }) |options, name| {
+        const result = try fixture.run(name, options, &.{"die"});
+        try testing.expectEqual(std.process.Child.Term{ .signal = .TERM }, result.term);
+        const receipt = try fixture.receipt(name);
+        try testing.expectEqual(.failed, receipt.outcome);
+        try testing.expectEqual(null, receipt.exit_code);
+        try testing.expectEqual(15, receipt.signal);
+        try testing.expectEqualStrings("TERM", receipt.command.signal.?);
+    }
+}
+
+test "a signal to the lane cancels it, which is no result of the command" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const fixture: *Fixture = try .init();
+    defer fixture.deinit();
+    for ([_][]const []const u8{ &.{}, &.{ "--timeout", "60" } }, [_][]const u8{ "a", "b" }) |options, name| {
+        var child = try std.process.spawn(io, .{
+            .argv = try std.mem.concat(fixture.arena, []const u8, &.{ &.{ fixture.jig, "lane", "run", "--name", name }, options, &.{ "--", fixture.probe, "wait" } }),
+            .cwd = .{ .path = fixture.app },
+            .environ_map = &fixture.environ,
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .ignore,
+        });
+        defer child.kill(io);
+        var buffer: [16]u8 = undefined;
+        var reader = child.stdout.?.readerStreaming(io, &buffer);
+        try testing.expectEqualStrings("ready\n", try reader.interface.takeDelimiterInclusive('\n'));
+        try std.posix.kill(child.id.?, .TERM);
+        try testing.expectEqual(std.process.Child.Term{ .exited = 125 }, try child.wait(io));
+        const receipt = try fixture.receipt(name);
+        try testing.expectEqual(.cancelled, receipt.outcome);
+        try testing.expectEqualStrings("signal", receipt.reason.?);
+        try testing.expectEqual(null, receipt.exit_code);
+        try testing.expectEqualStrings("TERM", receipt.command.signal.?);
+    }
+}
+
+test "a command does not go on when its start cannot be written down" {
+    const fixture: *Fixture = try .init();
+    defer fixture.deinit();
+    const probe = path.basename(fixture.probe);
+    try fixture.profiles(try fixture.arena.print(".{{ .name = \"a\", .mode = .git_worktree, .before = .{{.{{ .argv = .{{ \"{s}\", \"block\" }} }}}} }}", .{probe}));
+    for ([_][]const []const u8{ &.{}, &.{ "--timeout", "60" } }, [_][]const u8{ "a", "b" }) |options, name| {
+        const begin = Io.Clock.awake.now(io);
+        const result = try fixture.run(name, try std.mem.concat(fixture.arena, []const u8, &.{ &.{ "--profile", "a" }, options }), &.{"hold"});
+        try expectExit(125, result);
+        // It would hold the lock and the output for a minute.
+        try testing.expect(begin.durationTo(Io.Clock.awake.now(io)).toMilliseconds() < 30_000);
+        try io.sleep(.fromMilliseconds(300), .awake);
+        const held = try path.join(fixture.arena, &.{ fixture.lanes, name, "work", "held" });
+        const file = Io.Dir.cwd().openFile(io, held, .{ .mode = .read_write, .lock = .exclusive, .lock_nonblocking = true }) catch |err| {
+            try testing.expectEqual(error.FileNotFound, err);
+            continue;
+        };
+        file.close(io);
+    }
+}
+
+test "a receipt from before there were targets is listed and removed" {
+    const fixture: *Fixture = try .init();
+    defer fixture.deinit();
+    try fixture.write(".jig-lanes/app/old/receipt.json",
+        \\{"version":1,"lane":{"id":"1","name":"old"},"profile":"p","mode":"in_place","state":"running","workspace":"w","temp":"t","git":null,"staged_files":null,"command":{"program":"x","arg_count":0,"exit_code":null,"signal":null,"duration_ms":null},"hooks":[],"shims":[],"env":{"set":[],"unset":[]},"exit_code":null,"duration_ms":null}
+    );
+    const listed = try fixture.lane(&.{"list"});
+    try expectExit(0, listed);
+    try testing.expectEqualStrings("old\tinterrupted\tin_place\tp\tw\n", listed.stdout);
+    try expectExit(0, try fixture.lane(&.{ "remove", "old" }));
+    try testing.expect(!try fixture.exists(".jig-lanes/app/old"));
+}
+
+test {
+    _ = @import("target_e2e_test.zig");
 }

@@ -11,7 +11,7 @@ Command line tools that give people and coding agents fast, trustworthy feedback
 | `placement` | enforces module boundaries and API bans from a proved `placement.zon` contract |
 | `zbox` | builds without network or stray writes, and audits dependencies |
 | `jig wrap` | runs `zig` and prints actionable hints beside compiler errors |
-| `jig lane` | runs a command in an isolated workspace and writes a receipt |
+| `jig lane` | runs a command in a local or remote isolated workspace and writes a receipt |
 | `jig govern` | gates builds on one host by available jobs and memory |
 | `jig-env` | hydrates SHA-256-pinned toolchain bundles into a user-space virtual environment |
 | `jig-effects` | probes for `zig-bnc` (`--emit-effects`), diffs `effects.lock.zon`, or falls back to `static-check` |
@@ -75,6 +75,17 @@ jig-env run -- zig build test
 zloop check
 ztest witness --range src/foo.zig:10-25 --cmd "zig test src/foo.zig"
 ```
+
+### External Lane Targets (`jig lane`)
+
+Repo `jig.zon` declares portable lane requirements (`runs_on`, `needs`, timeouts); user target bindings live outside the repo in `~/.config/jig/targets.zon` (or `$JIG_TARGETS` / `--targets <file>`). External drivers speak the `JIG1` framed protocol, and `.ssh` runs `jig lane _worker` over `ssh -T -o BatchMode=yes`.
+
+- `jig lane run [--target T | --driver ARGV... | --ssh HOST] [options] -- <cmd...>`
+- `jig lane check [--profile P] [--target T] [--targets F | --driver ARGV... | --ssh HOST]`
+- `jig lane reap <run id> [--lease ID] [--target T] [--targets F | --driver ARGV... | --ssh HOST]` (updates the local receipt only when the lane lives in the current project's lane root; keep the JSON output if the run used a custom `--root` or `batch`)
+- `jig lane batch --batch <file> --out <dir>`
+
+Local and `.ssh` execution are not sandboxes and refuse lanes that request isolation, resource, or egress limits. On Linux and macOS, time limits stop the whole process group; on Windows, a time limit ends only the command process and its descendants end when `jig` exits. On a Windows `.ssh` worker, a dropped connection is not seen while the command leaves more input unread than the worker queue holds, so set `deadline_s` for those runs. Run `jig lane --help` for full options.
 
 ### Adding `affected-tests` in `build.zig`
 

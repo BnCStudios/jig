@@ -140,12 +140,16 @@ pub const Place = struct {
 
     /// A program from the config. Its path is relative to the config.
     pub fn anchor(self: *const Place, argv: []const []const u8) Allocator.Error![]const []const u8 {
-        if (path.isAbsolute(argv[0]) or isBare(argv[0])) return argv;
-        const own = try self.arena.dupe([]const u8, argv);
-        own[0] = try path.resolve(self.arena, &.{ self.config_dir, argv[0] });
-        return own;
+        return anchorIn(self.arena, self.config_dir, argv);
     }
 };
+
+pub fn anchorIn(arena: Allocator, dir: []const u8, argv: []const []const u8) Allocator.Error![]const []const u8 {
+    if (path.isAbsolute(argv[0]) or isBare(argv[0])) return argv;
+    const own = try arena.dupe([]const u8, argv);
+    own[0] = try path.resolve(arena, &.{ dir, argv[0] });
+    return own;
+}
 
 /// Whether a program is looked up in `PATH`.
 pub fn isBare(program: []const u8) bool {

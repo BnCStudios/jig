@@ -16,7 +16,7 @@ const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 const usage =
     \\usage: jig wrap [--config <file>] -- <zig args...>
     \\       jig wrap [--config <file>] --prove
-    \\       jig lane <run|list|remove|reveal> ..., see jig lane --help
+    \\       jig lane <run|batch|check|reap|list|remove|reveal> ..., see jig lane --help
     \\       jig govern [options] -- <command...>, see jig govern --help
     \\       jig version
     \\

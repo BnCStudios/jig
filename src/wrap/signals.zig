@@ -23,12 +23,16 @@ pub const Place = enum(u8) {
 };
 
 var place: std.atomic.Value(Place) = .init(.beside);
-/// The running command, minus the number of its process group, or 0.
+/// The running command, minus the number of its process group, 0, or `nobody`.
 var target: std.atomic.Value(i32) = .init(0);
 /// A signal that came before the command was running, or 0.
 var early: std.atomic.Value(u32) = .init(0);
 /// Whether one of `ending` was caught.
 var is_ending: std.atomic.Value(bool) = .init(false);
+/// Whether there was any signal, whoever it was for.
+var seen: std.atomic.Value(bool) = .init(false);
+/// In place of a command: signals are only written down, for `noted`.
+const nobody: i32 = std.math.maxInt(i32);
 
 /// Call this before the command is started.
 pub fn catchAll() void {
@@ -60,17 +64,20 @@ fn install(caught: []const posix.SIG) void {
 
 fn handle(signal: posix.SIG, info: *const posix.siginfo_t, _: ?*anyopaque) callconv(.c) void {
     const own_place = place.load(.acquire);
+    const to = target.load(.acquire);
+    if (signal != .CONT and signal != .TSTP) {
+        seen.store(true, .release);
+        is_ending.store(true, .release);
+    }
     // A key such as Ctrl-C goes to the whole process group, so the command has
     // got it already. A second one can mean "stop at once".
-    if (info.code > 0 and own_place == .beside) return;
-    const to = target.load(.acquire);
-    if (to != 0) posix.kill(to, signal) catch {};
+    if (info.code > 0 and own_place == .beside and to != nobody) return;
+    if (to != 0 and to != nobody) posix.kill(to, signal) catch {};
     switch (signal) {
         .CONT => {},
-        .TSTP => if (own_place == .front) stopHere(),
+        .TSTP => if (own_place == .front and to != nobody) stopHere(),
         else => {
             if (to == 0) early.store(@backingInt(signal), .release);
-            is_ending.store(true, .release);
         },
     }
 }
@@ -95,7 +102,19 @@ fn stopHere() void {
     // Without a shell that could let it go on, the system did not stop it at all, and
     // then there is no SIGCONT to pass on either.
     const to = target.load(.acquire);
-    if (to != 0) posix.kill(to, .CONT) catch {};
+    if (to != 0 and to != nobody) posix.kill(to, .CONT) catch {};
+}
+
+/// Keeps signals from ending this process, for one that looks at `noted` instead.
+pub fn note() void {
+    if (!has_signals) return;
+    target.store(nobody, .release);
+    catchAll();
+}
+
+/// Whether there was a signal since `note` or `catchAll`.
+pub fn noted() bool {
+    return seen.load(.acquire);
 }
 
 /// Forwards signals to `child` from now on.
