@@ -1416,7 +1416,10 @@ test "declarations are not trusted for a compiler of another version" {
 test "the names that std looks up in the root file are known" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const compiler = try compiler_ns.locate(arena.allocator(), testing.io, .{ .zig = "zig", .dir = .cwd() });
+    // Not `.cwd()`, in which macOS cannot start a program.
+    var cwd = try Dir.cwd().openDir(testing.io, ".", .{});
+    defer cwd.close(testing.io);
+    const compiler = try compiler_ns.locate(arena.allocator(), testing.io, .{ .zig = "zig", .dir = cwd });
     const path = try std.fs.path.join(arena.allocator(), &.{ compiler.lib_dir, "std" });
     var dir = try Dir.cwd().openDir(testing.io, path, .{ .iterate = true });
     defer dir.close(testing.io);
