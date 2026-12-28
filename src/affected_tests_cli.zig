@@ -56,7 +56,8 @@ const usage =
     \\                            external could call everything public
     \\  --input <path>            File every target depends on, repeatable
     \\                            (build.zig and build.zig.zon always are)
-    \\  --granularity <g>         What a target depends on (default: declaration)
+    \\  --granularity <g>         What a target depends on (default: declaration if
+    \\                            the command is {zig} test with {entry}, or file)
     \\                              declaration  what its tests can reach in the
     \\                                           files it imports. The entry has to
     \\                                           be the root file of the module
@@ -125,7 +126,8 @@ pub const Options = struct {
     optimize: []const u8 = "debug",
     zig: []const u8 = "zig",
     format: Format = .text,
-    granularity: affected_tests.Granularity = .declaration,
+    /// Null decides by the command, see `testsOnlyEntry`.
+    granularity: ?affected_tests.Granularity = null,
     test_deps_graph: ?[]const u8 = null,
     test_deps_revision: ?[]const u8 = null,
     test_deps_target: ?[]const u8 = null,
@@ -221,6 +223,16 @@ pub const Options = struct {
     }
 
     /// Whether the command runs the compiler that `--zig` names.
+    /// Whether the command is known to test the module of the entry and no other.
+    /// A step of a build script can do anything.
+    fn testsOnlyEntry(options: *const Options) bool {
+        var words = std.mem.tokenizeScalar(u8, options.exec, ' ');
+        if (!std.mem.eql(u8, words.next() orelse return false, "{zig}")) return false;
+        if (!std.mem.eql(u8, words.next() orelse return false, "test")) return false;
+        while (words.next()) |word| if (std.mem.eql(u8, word, "{entry}")) return true;
+        return false;
+    }
+
     fn usesCompiler(options: *const Options) bool {
         return std.mem.indexOf(u8, options.exec, "{zig}") != null;
     }
@@ -342,8 +354,13 @@ const Tool = struct {
     fn fillGraph(tool: *const Tool, graph: *Graph) !void {
         const options = tool.options;
         graph.is_threadsafe = true; // As `runWithArgs` asks for.
-        graph.granularity = options.granularity;
-        if (!tool.knows_compiler and options.granularity == .declaration) {
+        if (options.granularity) |granularity| {
+            graph.granularity = granularity;
+        } else if (!options.testsOnlyEntry()) {
+            graph.granularity = .file;
+            graph.wide_reason = .unknown_command;
+        }
+        if (!tool.knows_compiler and graph.granularity == .declaration) {
             graph.granularity = .file;
             graph.wide_reason = .other_compiler;
         }
@@ -1308,10 +1325,29 @@ test "explicit targets still resolve discovered packages" {
     try testing.expect(std.mem.indexOf(u8, t.err.written(), "EntryNotFound") != null);
 }
 
-test "by default, a pass outlives edits that its tests cannot reach" {
+test "only a command that tests the entry alone gets declarations by default" {
     var t: TestRun = try .init();
     defer t.deinit();
     t.granularity = null;
+    try t.write("src/root.zig", "test {}\n");
+    try testing.expectEqual(0, try t.call(&.{"--dry-run"}));
+    try t.expectOutput(" scope=declaration ");
+    try testing.expectEqual(0, try t.call(&.{ "--dry-run", "--exec", "{zig} test -lc {entry}" }));
+    try t.expectOutput(" scope=declaration ");
+    // Such a step can test other modules, or run programs.
+    for ([_][]const u8{ "{zig} build test-{name}", "{zig} build test {entry}", "{zig} test src/all.zig", "./test {entry}" }) |exec| {
+        try testing.expectEqual(0, try t.call(&.{ "--dry-run", "--exec", exec }));
+        try t.expectOutput(" scope=file why=unknown_command\n");
+    }
+    // The caller knows better.
+    try testing.expectEqual(0, try t.call(&.{ "--dry-run", "--exec", "{zig} build test-{name}", "--granularity", "declaration" }));
+    try t.expectOutput(" scope=declaration ");
+}
+
+test "a pass outlives edits that its tests cannot reach" {
+    var t: TestRun = try .init();
+    defer t.deinit();
+    t.granularity = "declaration";
     try t.write("packages/app/root.zig", "const c = @import(\"core_io\"); test { c.used(); }\n");
     try t.write("packages/core-io/root.zig", "pub fn used() void {}\npub fn unused() void {}\n");
     try testing.expectEqual(0, try t.call(&.{ "--exec", pass_exec }));
@@ -1698,7 +1734,7 @@ const DepsRun = struct {
 
     fn init() !DepsRun {
         var self: DepsRun = .{ .t = .{
-            .granularity = null,
+            .granularity = "declaration",
             .tmp = testing.tmpDir(.{}),
             .out = .init(testing.allocator),
             .err = .init(testing.allocator),

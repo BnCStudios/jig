@@ -64,7 +64,9 @@ const jig = @import("jig");
 _ = jig.addTestAffected(b, b.dependency("jig", .{}), .{
     .exec = "{zig} build test-{name}",
     .modules = &.{.{ .name = "framing", .path = "packages/wire/framing.zig" }},
-    .externals = &.{"build_options"},
+    .leaf_externals = &.{"build_options"},
+    // Each step runs the tests of one module, whose root file is the target.
+    .granularity = .declaration,
 });
 ```
 
@@ -72,10 +74,38 @@ _ = jig.addTestAffected(b, b.dependency("jig", .{}), .{
 - `zig build test-affected -- --all` - test everything, for CI
 - `zig build test-affected -- --help` - all options
 
-A target is skipped when the digest of every file it reaches through `@import`
-and `@embedFile` matches its last recorded pass. The digest also covers
-`build.zig`, `build.zig.zon`, the compiler, the platform, the optimize mode and
-the test command.
+A target is skipped when a digest of its sources matches its last recorded pass.
+The digest also covers `build.zig`, `build.zig.zon`, the compiler, the platform,
+the optimize mode and the test command. `--granularity`, or `.granularity`, says
+which part of the sources counts:
+
+- `declaration` - the declarations that the tests can reach through `@import`, and
+  the files that these embed. An edit to anything else, even in a file that the
+  target imports, leaves the pass valid
+- `file` - every byte of every file that the target imports or embeds
+
+`declaration` needs a target that is the root file of the one module whose tests
+the command runs. It is the default for `zig test` on that file. Any other `exec`
+gets `file` unless you ask, because a build step can also test other modules, or
+run programs that are built from the same files. Line numbers that a test reads
+from a stack trace need `file` too.
+
+Reach is found from source, without the compiler, and errs on the side of running:
+
+- `x.name` reaches every `name` in the containers in use, whatever `x` is.
+- A type or namespace that is used as a value, which includes nearly every type
+  with instances, brings in all of its public declarations.
+- `@src()` counts every byte of its file, and a computed `@field` or `@hasDecl`
+  every declaration.
+- A new import anywhere in the imported files changes the digest.
+- If one of these files does not compile by itself, or the compiler is of another
+  version than the one that built the tool, the target depends on whole files.
+
+The plan shows this per target: `scope=declaration decls=65/206`, or `scope=file`
+with the reason and the file.
+
+A target gains little within its own module, whose tests reach nearly all of it.
+The gain is in the modules that it imports.
 
 The compiler is identified by the contents of the executable that `zig env`
 names and by its library directory, not by its version. A pass from stock Zig
@@ -86,9 +116,11 @@ noticed.
 Targets default to `packages/*/root.zig` and `src/root.zig`, and those packages
 also resolve named imports (`core-io` matches `core_io`). Map any other named
 import with `modules`, or list it in `externals` when `build.zig` or
-`build.zig.zon` already covers it. A target that reaches an unmapped name always
-runs. Files that tests open at run time and C headers are not tracked unless
-they are passed as `modules` or `inputs`.
+`build.zig.zon` already covers it. List it in `leaf_externals` instead if it
+imports no module of the project, as build options do: any other external could
+call every public declaration of the modules. A target that reaches an unmapped
+name always runs. Files that tests open at run time and C headers are not tracked
+unless they are passed as `modules` or `inputs`.
 
 ## ztest
 

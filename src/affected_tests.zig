@@ -295,6 +295,9 @@ pub const Granularity = enum {
 pub const WideReason = enum {
     /// The caller asked for it.
     requested,
+    /// The command may test more than the module of the entry, and the caller did
+    /// not say that it does not.
+    unknown_command,
     /// The rules in `decl_reach.zig` are those of the compiler that this tool was
     /// built with.
     other_compiler,
@@ -1386,8 +1389,10 @@ pub const StepOptions = struct {
     leaf_externals: []const []const u8 = &.{},
     inputs: []const []const u8 = &.{},
     /// What has to change for a target to run again. For `.declaration`, each
-    /// target has to be the root file of the module whose tests it runs.
-    granularity: Granularity = .declaration,
+    /// target has to be the root file of the one module whose tests it runs. Null
+    /// is `.declaration` for `zig test` on the entry file, and `.file` for any
+    /// other `exec`, because a build step can test more than that.
+    granularity: ?Granularity = null,
 };
 
 /// For `build.zig`: adds a step that runs `cli`, the affected-tests executable,
@@ -1414,7 +1419,7 @@ pub fn addTestAffectedRun(b: *std.Build, cli: *std.Build.Step.Compile, options: 
     for (options.externals) |name| run.addArgs(&.{ "--external", name });
     for (options.leaf_externals) |name| run.addArgs(&.{ "--leaf-external", name });
     for (options.inputs) |path| run.addArgs(&.{ "--input", path });
-    if (options.granularity != .declaration) run.addArgs(&.{ "--granularity", @tagName(options.granularity) });
+    if (options.granularity) |granularity| run.addArgs(&.{ "--granularity", @tagName(granularity) });
     return run;
 }
 
