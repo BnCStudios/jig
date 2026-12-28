@@ -507,9 +507,13 @@ test "only a directory that a check has made is deleted" {
     try testing.expectEqualStrings("source", try tmp.dir.readFile(testing.io, "jig-repro/build.zig", &buffer));
     try tmp.dir.access(testing.io, "jig-repro/inner", .{});
 
-    // Left behind by a check. This one gets as far as starting the compiler.
+    // Left behind by a check.
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "jig-repro/" ++ marker_name, .data = marker_text });
-    try testing.expectError(error.FileNotFound, check(arena, testing.io, &work, &request));
+    var made = try work.claim(arena, testing.io, root);
+    try testing.expectError(error.FileNotFound, made.access(testing.io, "build.zig", .{}));
+    try made.createDirPath(testing.io, "build/out");
+    made.close(testing.io);
+    try work.clear(testing.io);
     try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "jig-repro", .{}));
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "jig-repro", .data = "a file" });
     try testing.expectError(error.WorkNotOwned, check(arena, testing.io, &work, &request));
