@@ -349,6 +349,15 @@ test "a signal reaches the command, and the governor ends the same way" {
     const fixture: *Fixture = try .init();
     defer fixture.deinit();
     for ([_]std.posix.SIG{ .TERM, .INT }) |signal| {
+        // A shell ignores SIGINT for what it starts in the background, and the
+        // governor would inherit that from here.
+        var old: std.posix.Sigaction = undefined;
+        std.posix.sigaction(signal, &.{
+            .handler = .{ .handler = std.posix.SIG.DFL },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        }, &old);
+        defer std.posix.sigaction(signal, &old, null);
         var holder = try fixture.holder(&.{});
         defer holder.child.kill(io);
         try std.posix.kill(holder.child.id.?, signal);
