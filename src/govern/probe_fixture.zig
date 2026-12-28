@@ -128,6 +128,10 @@ fn haveMet(io: Io, dir: Io.Dir) !bool {
         if (std.mem.endsWith(u8, entry.name, ".live")) live += 1;
     }
     if (live < 2) return false;
-    try dir.writeFile(io, .{ .sub_path = "met", .data = "" });
+    dir.writeFile(io, .{ .sub_path = "met", .data = "" }) catch |err| switch (err) {
+        // On macOS, that is also what it can say when another one creates it too.
+        error.FileNotFound => {},
+        else => |e| return e,
+    };
     return true;
 }

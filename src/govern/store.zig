@@ -103,11 +103,26 @@ pub const Store = struct {
         };
     }
 
+    /// The only file that several processes can create at once. On macOS, that can
+    /// fail with `FileNotFound` for one of them, although the directory is there. An
+    /// exclusive create tells whether the file came from somebody else. If it did, it
+    /// stays, since nobody deletes it.
+    fn openAdmission(self: *const Store) !Io.File {
+        const io = self.io;
+        return self.dir.createFile(io, admission_name, .{ .truncate = false, .read = true }) catch |err| {
+            if (!builtin.os.tag.isDarwin() or err != error.FileNotFound) return err;
+            return self.dir.createFile(io, admission_name, .{ .exclusive = true, .read = true }) catch |again| switch (again) {
+                error.PathAlreadyExists => self.dir.openFile(io, admission_name, .{ .mode = .read_write }),
+                else => |e| return e,
+            };
+        };
+    }
+
     /// Null when somebody else does not let go of it, for example because it was
     /// stopped at that moment. Closing the file releases it.
     pub fn lockAdmission(self: *const Store) !?Io.File {
         const io = self.io;
-        const file = try self.dir.createFile(io, admission_name, .{ .truncate = false, .read = true });
+        const file = try self.openAdmission();
         errdefer file.close(io);
         var waited: policy.Waited = .{ .last_ms = nowMs(io) };
         while (!try file.tryLock(io, .exclusive)) {
@@ -284,6 +299,36 @@ test "one at a time is admitted" {
     try testing.expect(!try other.tryLock(io, .exclusive));
     lock.close(io);
     try testing.expect(try other.tryLock(io, .exclusive));
+}
+
+test "all who are the first at the same moment get in" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const Racer = struct {
+        fn open(store: *const Store, ready: *std.atomic.Value(usize), all: usize) anyerror!void {
+            _ = ready.fetchAdd(1, .acq_rel);
+            while (ready.load(.acquire) < all) std.atomic.spinLoopHint();
+            (try store.openAdmission()).close(store.io);
+        }
+    };
+    const RACERS = 4;
+    for (0..500) |round| {
+        var name: [8]u8 = undefined;
+        const dir = try tmp.dir.createDirPathOpen(io, try std.mem.print(&name, "{d}", .{round}), .{});
+        const store: Store = .{ .io = io, .dir = dir };
+        defer dir.close(io);
+        var ready: std.atomic.Value(usize) = .init(0);
+        var threads: [RACERS]Io.Future(anyerror!void) = undefined;
+        var started: usize = 0;
+        errdefer {
+            // Nobody waits for those who never came.
+            ready.store(RACERS, .release);
+            for (threads[0..started]) |*thread| thread.cancel(io) catch {};
+        }
+        while (started < RACERS) : (started += 1) threads[started] = try io.concurrent(Racer.open, .{ &store, &ready, RACERS });
+        for (&threads) |*thread| try thread.await(io);
+    }
 }
 
 test "the default directory belongs to one user and one host" {
