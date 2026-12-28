@@ -1,32 +1,15 @@
 //! Affected-test selection from the module import graph.
 //!
 //! A `Graph` reads every file a test target can reach through `@import` and
-//! `@embedFile`, and gives each target one SHA-256 digest. A target whose digest
-//! matches its last recorded pass can be skipped.
+//! `@embedFile`, and gives each target one SHA-256 digest, see `Granularity`. A target
+//! whose digest matches its last recorded pass can be skipped. One that reaches an
+//! unmapped name, a path outside the root, or a computed `@embedFile` path always runs:
+//! a skip must never hide an input that was not hashed.
 //!
-//! With `Granularity.declaration` the digest covers only the declarations that
-//! the tests can reach, as `decl_reach.zig` finds them. It also covers which
-//! file imports which, because the compiler loads and checks a file even if only
-//! dead code imports it. If one of these files does not compile by itself, the
-//! target falls back to `Granularity.file`, which covers every byte of every
-//! file. A `Plan` says so. For declarations, `entry` has to be the root file of
-//! the one module whose tests the target runs: tests in other modules, and
-//! programs that the test builds from the same files, are not seen. An external
-//! package may call the modules of the project, so every public declaration of
-//! them counts for a target that imports one, unless it is a leaf.
-//!
-//! Named imports only have a meaning inside `build.zig`, so the caller maps
-//! them with `addModule` or `addExternal`. A target that reaches an unmapped
-//! name, a path outside the root, or a computed `@embedFile` path is always
-//! run: a skip must never hide an input that was not hashed.
-//!
-//! Not tracked: files a test opens at run time, environment variables, and
-//! C headers, unless they are passed as modules or inputs. This includes a
-//! source file that a test reads as text without `@embedFile`.
-//!
+//! Not tracked unless passed as modules or inputs: files a test opens at run time,
+//! environment variables, C headers, and sources read as text without `@embedFile`.
 //! Storage is reserved up front by `Graph.create` and `Cache.init`, but for the
-//! declarations, which `decl_reach.zig` bounds. Traversal uses worklists instead
-//! of recursion.
+//! declarations, which `decl_reach.zig` bounds. Worklists take the place of recursion.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -287,7 +270,16 @@ pub const Salt = struct {
 pub const Granularity = enum {
     /// Every byte of every file that a target imports or embeds.
     file,
-    /// The declarations that its tests can reach.
+    /// The declarations that its tests can reach, as `decl_reach.zig` finds them, and
+    /// which file imports which, because the compiler loads and checks a file even if
+    /// only dead code imports it. A target with a file that does not compile by itself
+    /// falls back to `file`, and its `Plan` says so.
+    ///
+    /// `entry` has to be the root file of the one module whose tests the target runs:
+    /// tests in other modules, and programs that the test builds from the same files,
+    /// are not seen. An external package may call the modules of the project, so every
+    /// public declaration of them counts for a target that imports one, unless it is a
+    /// leaf.
     declaration,
 };
 

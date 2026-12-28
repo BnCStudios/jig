@@ -1,44 +1,15 @@
 //! Which declarations of a set of Zig files a test target can reach, found from
-//! source alone.
+//! source alone. The language rules are those of Zig 0.17.
 //!
-//! `Index.addFile` cuts a file into units: one per container-level declaration,
-//! at any depth, and one for the file itself. The text of a unit excludes the
-//! units inside it. `Closure` starts at a file and collects the units that
-//! the compiler could analyze or the tests could run. What it leaves out can be
-//! replaced by a compile error without the compiler noticing, and
-//! `decl_reach_oracle.zig` holds it to that.
+//! `Index.addFile` cuts a file into units: one per container-level declaration, at any
+//! depth, and one for the file itself, without the text of the units inside it.
+//! `Closure` collects the units that the compiler could analyze or the tests could run,
+//! and says why that is sound. `decl_reach_oracle.zig` holds it to that.
 //!
-//! Why this is sound. The compiler analyzes a declaration for one of these
-//! reasons, and each of them is a rule here:
-//! - It is a `test`, a `comptime` block or an `export` of an analyzed container.
-//!   Tests only count in files of the module under test. Container fields belong
-//!   to the unit around them, so they are always included.
-//! - Analyzed code in the same file names it. Such a name can only mean a
-//!   declaration of an enclosing container, because a local must not shadow one.
-//! - Analyzed code names it after a dot. The type before the dot is not known
-//!   here, so `.name` reaches every `name` of every analyzed container, of which
-//!   the private ones only from their own file.
-//! - Code gets hold of the container as a value, and picks the declaration by a
-//!   name that is not in the source, as `std` does with `format` or `eql` and as
-//!   `@field` or a list of declarations can. A container escapes when it is
-//!   mentioned in any way but as `container.name`, an alias, a discard, or a
-//!   callee. All public declarations of an escaped container are reached, and
-//!   escape too. There is no list of names that `std` might ask for.
-//! - A computed `@field` or `@hasDecl` can also see private declarations of its
-//!   own file, so the whole file is reached.
-//! - The start code looks for it in the root file, see `root_names`.
-//! - Code that is not in the index names it. The caller has to say which files
-//!   such code can import, see `Closure.expose`.
-//!
-//! `@src()` tells the position of the code around it, so the file then counts
-//! with every byte. Comments and white space do not count otherwise.
-//!
-//! Not covered: line numbers that a test reads from a stack trace, and numbers
-//! that the compiler gives to types and errors in the order it finds them. The
-//! language rules above are those of Zig 0.17.
-//!
-//! Nothing here performs I/O. Sizes are bounded, and there is no recursion but
-//! that of the parser and `AstGen`, on nesting that `parseBounded` limits.
+//! Not covered: line numbers that a test reads from a stack trace, and numbers that the
+//! compiler gives to types and errors in the order it finds them. Nothing here performs
+//! I/O. Sizes are bounded, and there is no recursion but that of the parser and `AstGen`,
+//! on nesting that `parseBounded` limits.
 
 const std = @import("std");
 const static_check = @import("static_check.zig");
@@ -851,6 +822,32 @@ const Reader = struct {
 
 /// The declarations behind one target. Reusable, so that a plan for many targets
 /// allocates once.
+///
+/// What it leaves out can be replaced by a compile error without the compiler
+/// noticing. The compiler analyzes a declaration for one of these reasons, and each
+/// of them is a rule here:
+/// - It is a `test`, a `comptime` block or an `export` of an analyzed container.
+///   Tests only count in files of the module under test. Container fields belong
+///   to the unit around them, so they are always included.
+/// - Analyzed code in the same file names it. Such a name can only mean a
+///   declaration of an enclosing container, because a local must not shadow one.
+/// - Analyzed code names it after a dot. The type before the dot is not known
+///   here, so `.name` reaches every `name` of every analyzed container, of which
+///   the private ones only from their own file.
+/// - Code gets hold of the container as a value, and picks the declaration by a
+///   name that is not in the source, as `std` does with `format` or `eql` and as
+///   `@field` or a list of declarations can. A container escapes when it is
+///   mentioned in any way but as `container.name`, an alias, a discard, or a
+///   callee. All public declarations of an escaped container are reached, and
+///   escape too. There is no list of names that `std` might ask for.
+/// - A computed `@field` or `@hasDecl` can also see private declarations of its
+///   own file, so the whole file is reached.
+/// - The start code looks for it in the root file, see `root_names`.
+/// - Code that is not in the index names it. The caller has to say which files
+///   such code can import, see `expose`.
+///
+/// `@src()` tells the position of the code around it, so the file then counts
+/// with every byte. Comments and white space do not count otherwise.
 pub const Closure = struct {
     index: *const Index,
     units: []Use,

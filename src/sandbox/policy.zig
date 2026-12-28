@@ -1,23 +1,8 @@
 //! `deps.policy.zon` parsing, package identity, and exact-hash grant matching.
 //!
-//! Example policy:
-//!
-//!     .{
-//!         .version = 1,
-//!         .defaults = .{ .std = .{ "mem", "math", "fmt" } },
-//!         .packages = .{
-//!             .{
-//!                 .hash = "zlib-1.3.1-AAAA...",
-//!                 .build_script = .sandboxed,
-//!                 .native = true,
-//!                 .std = .{"Io"},
-//!             },
-//!         },
-//!     }
-//!
-//! Grants only ever widen the defaults, and only for a package whose content
-//! hash equals the listed hash byte for byte. Any other package, including a
-//! new version of a granted one, gets the defaults.
+//! Grants only ever widen the defaults, and only for a package whose content hash equals
+//! the listed hash byte for byte. Any other package, including a new version of a granted
+//! one, gets the defaults. `Policy` has an example.
 
 const std = @import("std");
 const Io = std.Io;
@@ -90,6 +75,20 @@ pub const Grants = struct {
     }
 };
 
+/// Example:
+///
+///     .{
+///         .version = 1,
+///         .defaults = .{ .std = .{ "mem", "math", "fmt" } },
+///         .packages = .{
+///             .{
+///                 .hash = "zlib-1.3.1-AAAA...",
+///                 .build_script = .sandboxed,
+///                 .native = true,
+///                 .std = .{"Io"},
+///             },
+///         },
+///     }
 pub const Policy = struct {
     version: u32,
     defaults: Defaults = .{},

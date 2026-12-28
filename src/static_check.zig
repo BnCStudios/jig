@@ -1,50 +1,11 @@
-//! static_check: bounded static analysis for Zig source files.
+//! static_check: bounded static analysis for Zig source files, see `Rule`.
 //!
-//! Each file is tokenized, size-checked, parsed once with `std.zig.Ast`, and
-//! then inspected by flat loops over the token and node arrays. Nothing in this
-//! module recurses, and every buffer has an explicit `MAX_*` bound. The standard
-//! library parser is recursive descent, so `MAX_NESTING` and `MAX_CHAINED` are
-//! enforced on the token stream before the parser runs. Exceeding any bound is reported as a
-//! `limit-exceeded` error; input is never skipped silently.
-//!
-//! Rules
-//!
-//! - `no-direct-io` (error): library code reaching `std.fs`, `std.net`,
-//!   `std.os`, `std.posix`, `std.http.Client`, `std.Io`, `std.process`,
-//!   `std.time.sleep`, or `std.crypto.random`. Aliases such as
-//!   `const posix = std.posix;` are followed. What is reported is an operation,
-//!   not a mention: types, constants, and an injected `io: std.Io` parameter
-//!   carry no ambient access and are accepted, as are the in-memory
-//!   `std.Io.Writer` and `std.Io.Reader` interfaces and `std.fs.path`.
-//!   Method calls on values (`dir.openFile(io, ..)`) need type information and
-//!   are outside what a syntactic check can see.
-//! - `bounded-alloc` (error): library code using a process-wide allocator, or
-//!   allocating dynamically in a file that names no limit (`MAX_*`, `*_MAX`,
-//!   `max_*`, `*_max`, or `*_max_*` as a constant, a field, or a member access).
-//! - `no-env-flag` (error): project-prefixed or feature-toggle environment
-//!   variable lookups, in every file, except for names in `Options.allowed_env`.
-//! - `stateful-invariants` (warning): see `checkStatefulStructs` for the
-//!   heuristic.
-//! - `no-em-dash` (error): U+2014 anywhere in the source text, in every file.
-//! - `unused-import` (error): a private container-level `@import` binding that
-//!   nothing in the file refers to. Being named only by aliases that are
-//!   themselves unused does not count as use; `_ = name;`, uses in tests, and
-//!   `refAllDecls(@This())` in the same container do. `A.name` and
-//!   `@field(A, "name")` count for the container that `A` names, or for every
-//!   container when that cannot be told. Applies to entry points too, but not
-//!   to test files.
-//! - `undeclared-authority` (error): library code reaching the clock, dynamic
-//!   libraries, files, the heap, the network, processes, randomness, threads,
-//!   or a foreign symbol (`extern fn`, `@extern`, `std.c`) in a way the first
-//!   two rules do not cover, so one access is never reported twice. It also
-//!   reports an OS namespace used as a value, as in `@field(std.posix, name)`
-//!   or `f(std.c)`, because later uses cannot be followed. A file declares
-//!   authority by being exempt.
-//!
-//! `no-direct-io`, `bounded-alloc`, `stateful-invariants`, and
-//! `undeclared-authority` apply to library code only. Entry-point
-//! directories, build scripts, test files, `test` blocks, and private top-level
-//! declarations used only by `test` blocks are exempt from them.
+//! Each file is tokenized, size-checked, parsed once with `std.zig.Ast`, and then
+//! inspected by flat loops over the token and node arrays. Nothing in this module
+//! recurses, and every buffer has an explicit `MAX_*` bound. The standard library parser
+//! is recursive descent, so `MAX_NESTING` and `MAX_CHAINED` are enforced on the token
+//! stream before the parser runs. Exceeding any bound is reported as a `limit-exceeded`
+//! error; input is never skipped silently.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -78,13 +39,44 @@ pub const MAX_SUBJECT_BYTES: usize = 160;
 
 pub const Severity = enum { warning, @"error" };
 
+/// `no_direct_io`, `bounded_alloc`, `stateful_invariants`, and `undeclared_authority`
+/// apply to library code only. Entry-point directories, build scripts, test files,
+/// `test` blocks, and private top-level declarations used only by `test` blocks are
+/// exempt from them.
 pub const Rule = enum {
+    /// Library code reaching `std.fs`, `std.net`, `std.os`, `std.posix`,
+    /// `std.http.Client`, `std.Io`, `std.process`, `std.time.sleep`, or
+    /// `std.crypto.random`. Aliases such as `const posix = std.posix;` are followed.
+    /// What is reported is an operation, not a mention: types, constants, and an
+    /// injected `io: std.Io` parameter carry no ambient access and are accepted, as are
+    /// the in-memory `std.Io.Writer` and `std.Io.Reader` interfaces and `std.fs.path`.
+    /// Method calls on values (`dir.openFile(io, ..)`) need type information and are
+    /// outside what a syntactic check can see.
     no_direct_io,
+    /// Library code using a process-wide allocator, or allocating dynamically in a file
+    /// that names no limit (`MAX_*`, `*_MAX`, `max_*`, `*_max`, or `*_max_*` as a
+    /// constant, a field, or a member access).
     bounded_alloc,
+    /// Project-prefixed or feature-toggle environment variable lookups, in every file,
+    /// except for names in `Options.allowed_env`.
     no_env_flag,
+    /// See `checkStatefulStructs` for the heuristic.
     stateful_invariants,
+    /// U+2014 anywhere in the source text, in every file.
     no_em_dash,
+    /// A private container-level `@import` binding that nothing in the file refers to.
+    /// Being named only by aliases that are themselves unused does not count as use;
+    /// `_ = name;`, uses in tests, and `refAllDecls(@This())` in the same container do.
+    /// `A.name` and `@field(A, "name")` count for the container that `A` names, or for
+    /// every container when that cannot be told. Applies to entry points too, but not to
+    /// test files.
     unused_import,
+    /// Library code reaching the clock, dynamic libraries, files, the heap, the network,
+    /// processes, randomness, threads, or a foreign symbol (`extern fn`, `@extern`,
+    /// `std.c`) in a way that `no_direct_io` and `bounded_alloc` do not cover, so one
+    /// access is never reported twice. It also reports an OS namespace used as a value,
+    /// as in `@field(std.posix, name)` or `f(std.c)`, because later uses cannot be
+    /// followed. A file declares authority by being exempt.
     undeclared_authority,
     parse_error,
     limit_exceeded,

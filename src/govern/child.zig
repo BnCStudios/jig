@@ -1,33 +1,15 @@
-//! Runs the command of a governor, so that its seat is held for as long as the
-//! command runs, and no longer.
+//! Runs the command of a governor, so that its seat is held for as long as the command
+//! runs, and no longer. No command inherits the lock of a seat, because a daemon that a
+//! build leaves running would hold it forever. When a governor is killed without notice:
 //!
-//! No command inherits the lock of a seat: a daemon that a build leaves running
-//! would hold it forever. But a governor can be killed without notice, and its
-//! command would go on without a seat. What happens then:
+//! POSIX:   `guard`, a process between the two that holds the same lock, ends the process
+//!          group of the command. The seat is free once the group is empty.
+//! Windows: the system ends the job object with the command in it. The seat can be free
+//!          an instant before the last process is gone.
 //!
-//! POSIX: between the governor and the command is a guard, which is this program
-//!        again, and holds the same lock. The command leads a process group, in which
-//!        are the programs that it starts, such as the compilers of a `zig build`.
-//!        When the governor is gone, the guard sends the group SIGTERM, and SIGKILL
-//!        after `GRACE_MS`. The seat is free once the group is empty. The guard sees
-//!        that the governor is gone within `WATCH_MS`.
-//! Windows: the command is in a job object that the system ends together with the
-//!        governor. The seat can be free an instant before the last process is gone.
-//!
-//! The same happens to what is left of the group when the command was ended by a
-//! signal. What a command that ended by itself has left running is not touched.
-//!
-//! The guard has a process group of its own too, so that a signal to the whole group of
-//! the governor, as a timeout sends it, does not end the guard with it. The keys of a
-//! terminal go to the group of the governor alone, so they are passed on, see
-//! `signals.Place`. A command that reads from the terminal gets it for that time, see
-//! `Terminal`.
-//!
-//! Inside of another governor, a command stays in the group that is there already, so
-//! that the outer guard reaches it.
-//!
-//! Not covered: on POSIX, programs that leave the group, and a guard that is killed
-//! too. On Windows the job has them all.
+//! What is left of the group when a signal ended the command is ended too, but not what a
+//! command that ended by itself has left running. Not covered on POSIX: programs that
+//! leave the group, and a guard that is killed too.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -119,6 +101,18 @@ fn finish(term: std.process.Child.Term) u8 {
 
 /// The other side of `run`. `args` start after `guard_option`. Null when they are
 /// not from there.
+///
+/// The command leads a process group, in which are the programs that it starts, such as
+/// the compilers of a `zig build`. The guard sees within `WATCH_MS` that the governor is
+/// gone, and sends the group SIGTERM, and SIGKILL after `GRACE_MS`. Inside of another
+/// governor, a command stays in the group that is there already, so that the outer guard
+/// reaches it.
+///
+/// The guard has a process group of its own too, so that a signal to the whole group of
+/// the governor, as a timeout sends it, does not end the guard with it. The keys of a
+/// terminal go to the group of the governor alone, so they are passed on, see
+/// `signals.Place`. A command that reads from the terminal gets it for that time, see
+/// `Terminal`.
 pub fn guard(io: Io, environ: *const Environ.Map, args: []const []const u8, log: *Io.Writer) !?u8 {
     if (is_windows or args.len < 4 or !std.mem.eql(u8, args[2], "--")) return null;
     const parent = std.fmt.parseInt(std.posix.pid_t, args[0], 10) catch return null;

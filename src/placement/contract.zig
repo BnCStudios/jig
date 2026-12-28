@@ -1,21 +1,13 @@
-//! The placement contract: what a config file such as `placement.zon` says about
-//! where code goes.
+//! The placement contract: what a config file such as `placement.zon` says about where
+//! code goes.
 //!
-//! Nothing here names a project. The rules, the packages and the names that must
-//! stay private all come from the config of the caller, either at run time with
+//! Nothing here names a project. The rules, the packages and the names that must stay
+//! private all come from the config of the caller, either at run time with
 //! `std.zon.parse` or at compile time with
 //! `const config: Config = @import("placement.zon");`.
 //!
-//! Each rule needs
-//!
-//! - `use`: what to use instead.
-//! - `bans`: what the scanner reports.
-//! - `planted`: a mistake for every ban, which the scanner must report.
-//! - `lookalike`: code that only looks like the mistake and must stay silent.
-//!
-//! A rule that needs judgment to decide has no place in a contract. `validate`
-//! rejects a rule that lacks one of these parts, and `prove.config` one whose
-//! examples do not behave.
+//! A rule that needs judgment to decide has no place in a contract. `validate` rejects a
+//! rule that lacks a part, and `prove.config` one whose examples do not behave.
 
 const std = @import("std");
 const Writer = std.Io.Writer;
@@ -47,6 +39,9 @@ pub const Config = struct {
     private_names: []const []const u8 = &.{},
 };
 
+/// Needs `use`: what to use instead, `bans`: what the scanner reports, `planted`: a
+/// mistake for every ban, which the scanner must report, and `lookalike`: code that only
+/// looks like the mistake and must stay silent.
 pub const Rule = struct {
     id: []const u8,
     need: []const u8,

@@ -1,33 +1,25 @@
-//! Decides whether negative fixtures prove a boundary.
-//!
-//! A boundary is a set of compiler settings under which a module cannot reach
-//! something. Two settings do that, and neither is a sandbox:
-//!
-//! - The target. Every module can import `std`, so no module graph keeps it away
-//!   from the file system. On `pure_target` there is no operating system behind
-//!   `std`, though: `std.Io.Dir.cwd`, `std.Io.Threaded`, `std.process.Environ` and
-//!   `std.posix.system` do not compile once they are used. A freestanding target of
-//!   another architecture is weaker, because `std.os.linux` still has raw system
-//!   calls there.
-//! - The module graph. An import that the settings leave out cannot be imported.
+//! Decides whether negative fixtures prove a boundary: a set of compiler settings under
+//! which a module cannot reach something. Two settings do that, and neither is a sandbox:
+//! the target, see `pure_target`, and the module graph, since an import that the settings
+//! leave out cannot be imported.
 //!
 //! Not caught:
-//!
-//! - Code that nothing uses. Zig does not analyze it, so an unused import or an
-//!   unused function never fails. A fixture has to use what it reaches for, and a
-//!   control only vouches for what it uses.
-//! - What the caller hands over. A function that takes a `std.Io` can connect and
-//!   read with it, which is the point of passing it.
-//! - `extern` functions and inline assembly. A declaration without a definition
-//!   compiles, and only linking or running it would tell.
-//! - `if (builtin.os.tag == ...)`. Code for another target is not analyzed.
+//! - Code that nothing uses, or that is behind `if (builtin.os.tag == ...)`. Zig does not
+//!   analyze it, so a fixture has to use what it reaches for, and a control only vouches
+//!   for what it uses.
+//! - What the caller hands over, such as a `std.Io`, which is the point of passing it.
+//! - `extern` functions and inline assembly. Only linking or running them would tell.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Message = @import("reply.zig").Message;
 
-/// Where `std` has neither an operating system nor raw system calls.
+/// Where `std` has neither an operating system nor raw system calls. Every module can
+/// import `std`, so no module graph keeps it away from the file system. But here,
+/// `std.Io.Dir.cwd`, `std.Io.Threaded`, `std.process.Environ` and `std.posix.system` do
+/// not compile once they are used. A freestanding target of another architecture is
+/// weaker, because `std.os.linux` still has raw system calls there.
 pub const pure_target = "wasm32-freestanding";
 /// Stands for the machine that runs the check.
 pub const native_target = "native";
