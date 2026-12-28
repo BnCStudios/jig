@@ -17,11 +17,13 @@ const usage =
     \\usage: jig wrap [--config <file>] -- <zig args...>
     \\       jig wrap [--config <file>] --prove
     \\       jig lane <run|list|remove|reveal> ..., see jig lane --help
+    \\       jig govern [options] -- <command...>, see jig govern --help
     \\       jig version
     \\
     \\jig wrap runs the real zig with its exit code, stdout and stderr, and adds at
     \\most five lines that start with "jig hint: " to stderr when it fails. jig lane
-    \\runs a command in a workspace of its own, and leaves a receipt.
+    \\runs a command in a workspace of its own, and leaves a receipt. jig govern makes
+    \\commands wait for each other, so that together they do not use up this host.
     \\
     \\  --config <file>  hints of your own, and where the placement contract is
     \\  --prove          compile the examples of every hint with the real zig
@@ -95,6 +97,7 @@ fn run(init: std.process.Init) !u8 {
         .environ = init.environ_map,
     });
     if (args.len > 0 and std.mem.eql(u8, args[0], "lane")) return jig.lane.cli.main(init.gpa, arena, init.io, init.environ_map, args[1..]);
+    if (args.len > 0 and std.mem.eql(u8, args[0], "govern")) return jig.govern.cli.main(init.gpa, arena, init.io, init.environ_map, args[1..], .{});
     if (args.len > 0 and codemode.owns(args[0])) return codemode.run(init, args, jig.version);
     const command = parse(args) catch {
         std.debug.print("{s}\n{s}", .{ usage, codemode.usage });
