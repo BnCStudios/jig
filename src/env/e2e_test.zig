@@ -130,7 +130,11 @@ test "a wrong SHA-256 installs nothing, and a changed manifest stops run" {
     try f.writeManifest(&@as([64]u8, @splat('0')));
     try f.expect(127, &.{ "run", "--", "inner", "path" }, "");
     try f.expect(1, &.{"doctor"}, "env.zon does not pin");
-    try f.expect(1, &.{ "sync", "--data-dir", ".cache/tools" }, "");
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "my project/env.zon", .data = right });
+    const cache_res = try f.run(&.{ "sync", "--data-dir", ".cache/tools" });
+    try testing.expectEqual(@as(u8, 1), cache_res.code);
+    try testing.expect(std.mem.find(u8, cache_res.stderr, "in a cache") != null);
+    try testing.expectError(error.FileNotFound, f.tmp.dir.access(testing.io, "my project/.cache/tools", .{}));
     try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "my project/env.zon", .data = ".{ .version = 1 }" });
     try f.expect(2, &.{"sync"}, "");
 }

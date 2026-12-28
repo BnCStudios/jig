@@ -4,9 +4,9 @@
 //! leave out cannot be imported.
 //!
 //! Not caught:
-//! - Code that nothing uses, or that is behind `if (builtin.os.tag == ...)`. Zig does not
-//!   analyze it, so a fixture has to use what it reaches for, and a control only vouches
-//!   for what it uses.
+//! - Code that nothing uses, or code for another target behind `if (builtin.os.tag == ...)`.
+//!   Zig does not analyze the inactive branch, so a fixture has to use what it reaches for,
+//!   and a control only vouches for what it uses.
 //! - What the caller hands over, such as a `std.Io`, which is the point of passing it.
 //! - `extern` functions and inline assembly. Only linking or running them would tell.
 

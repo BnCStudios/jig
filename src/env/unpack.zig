@@ -188,16 +188,19 @@ const Unpacker = struct {
 
     fn addLink(self: *Unpacker, path: []const u8, target: []const u8) !void {
         if (path.len == 0) return error.BadPathInArchive;
-        if (!staysInside(path, target)) return error.LinkOutside;
         const link: Link = .{ .path = path, .target = try self.arena.dupe(u8, target) };
         try self.links.append(self.arena, link);
         try self.addEntry(.{ .path = path, .link = link.target });
     }
 
     fn createLinks(self: *Unpacker) !void {
+        // Check targets after every link path is known, so chained links cannot escape.
         for (self.links.items) |link| {
+            if (!staysInside(link.path, link.target, self.links.items)) return error.LinkOutside;
             // Below another link, `..` would mean something else.
             for (self.links.items) |other| if (isBelow(link.path, other.path)) return error.LinkOutside;
+        }
+        for (self.links.items) |link| {
             if (std.fs.path.dirnamePosix(link.path)) |parent| try self.dest.createDirPath(self.io, parent);
             const is_directory = if (builtin.os.tag == .windows) try self.pointsToDirectory(link) else false;
             try self.dest.symLink(self.io, link.target, link.path, .{ .is_directory = is_directory });
@@ -248,22 +251,46 @@ fn cleanPath(arena: Allocator, path: []const u8) ![]const u8 {
     return clean.items;
 }
 
-/// Whether the target of a link at `path` is below the top directory.
-fn staysInside(path: []const u8, target: []const u8) bool {
+/// Whether the target of a link at `path` is below the top directory. Rejects any `..`
+/// that follows a component naming an archive link, because that link can change depth.
+fn staysInside(path: []const u8, target: []const u8, links: []const Unpacker.Link) bool {
     if (target.len == 0 or target[0] == '/') return false;
     var depth = std.mem.countScalar(u8, path, '/');
+    var seen_link = false;
+    var resolved: [Io.Dir.max_path_bytes]u8 = undefined;
+    var resolved_len: usize = 0;
+    if (std.fs.path.dirnamePosix(path)) |parent| {
+        if (parent.len > resolved.len) return false;
+        @memcpy(resolved[0..parent.len], parent);
+        resolved_len = parent.len;
+    }
     var parts = std.mem.tokenizeScalar(u8, target, '/');
     while (parts.next()) |part| {
         for (part) |byte| if (byte == 0 or byte == '\\' or byte == ':') return false;
         if (std.mem.eql(u8, part, ".")) continue;
         if (!std.mem.eql(u8, part, "..")) {
+            const need_sep: usize = if (resolved_len > 0) 1 else 0;
+            if (resolved_len + need_sep + part.len > resolved.len) return false;
+            if (need_sep == 1) {
+                resolved[resolved_len] = '/';
+                resolved_len += 1;
+            }
+            @memcpy(resolved[resolved_len .. resolved_len + part.len], part);
+            resolved_len += part.len;
+            if (isLinkPath(resolved[0..resolved_len], links)) seen_link = true;
             depth += 1;
         } else {
-            if (depth == 0) return false;
+            if (depth == 0 or seen_link) return false;
             depth -= 1;
+            resolved_len = if (std.mem.lastIndexOfScalar(u8, resolved[0..resolved_len], '/')) |sep| sep else 0;
         }
     }
     return true;
+}
+
+fn isLinkPath(path: []const u8, links: []const Unpacker.Link) bool {
+    for (links) |link| if (std.ascii.eqlIgnoreCase(path, link.path)) return true;
+    return false;
 }
 
 /// Without regard to case, as many file systems do.
@@ -493,4 +520,26 @@ test "paths of an archive stay below it" {
     }
     try testing.expect(isBelow("Lib/a", "lib"));
     try testing.expect(!isBelow("library/a", "lib"));
+}
+
+test "chained archive links cannot use .. after an earlier link" {
+    const links = [_]Unpacker.Link{
+        .{ .path = "tool-1.0/up0", .target = "." },
+        .{ .path = "tool-1.0/up1", .target = "up0/.." },
+        .{ .path = "tool-1.0/L", .target = "." },
+    };
+    try testing.expect(!staysInside("tool-1.0/up1", "up0/..", &links));
+    try testing.expect(!staysInside("tool-1.0/x", "L/sub/../..", &links));
+    try testing.expect(!staysInside("tool-1.0/x", "l/sub/..", &links));
+    try testing.expect(staysInside("tool-1.0/sbin/tool", "../bin/tool", &links));
+
+    var f: Fixture = .init();
+    defer f.deinit();
+    var bytes: Io.Writer.Allocating = .init(testing.allocator);
+    defer bytes.deinit();
+    try makeZip(&bytes.writer, &.{
+        .{ .name = "tool-1.0/up0", .data = ".", .mode = 0o120777 },
+        .{ .name = "tool-1.0/up1", .data = "up0/..", .mode = 0o120777 },
+    });
+    try testing.expectError(error.LinkOutside, f.unpackTo("chained", bytes.written(), .zip));
 }
