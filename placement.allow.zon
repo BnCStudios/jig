@@ -1,0 +1,10 @@
+.{
+    .allow = .{
+        .{
+            .rule = "http.client",
+            .path = "src/env/hydrate.zig",
+            .count = 1,
+            .reason = "jig-env downloads the pinned archives, and the package of the example contract does not exist",
+        },
+    },
+}

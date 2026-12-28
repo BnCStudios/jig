@@ -1,18 +1,12 @@
-//! Measures how much memory is available, and how much of it the running builds
-//! already use. It is an error when that is not known, and never a guess.
+//! Measures how much memory is available, and how much of it the running builds already
+//! use, see `Tree.used`. It is an error when that is not known, and never a guess.
 //!
-//! Linux:   `MemAvailable`, or less where a control group around this process has
-//!          less left. Swap does not count.
-//! macOS:   free, purgeable, and inactive pages that are backed by files. Inactive
-//!          pages of programs would have to be compressed first, so they do not count.
-//! Windows: available physical memory, or what is left of the commit limit when that
-//!          is less. The limits of a job object around this process are not seen.
-//!
-//! What a build uses is only measured on Linux: the anonymous memory of all processes
-//! below its governor. A page that several processes share after a fork is there once,
-//! so each counts with its share, see `linux.Use`. Too much would be taken for memory
-//! that the build has already got, and let others in too early. Elsewhere, and for a process that left the tree, it is zero,
-//! so a build counts with its whole reservation on top of what it uses.
+//! Linux:   `MemAvailable`, or less where a control group around this process has less
+//!          left. Swap does not count.
+//! macOS:   free, purgeable, and inactive pages that are backed by files. Inactive pages
+//!          of programs would have to be compressed first, so they do not count.
+//! Windows: available physical memory, or what is left of the commit limit when that is
+//!          less. The limits of a job object around this process are not seen.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -33,7 +27,12 @@ pub const Tree = struct {
     pid: u32,
     /// As in `policy.Record`. 0 is not known.
     started: u64,
-    /// Bytes, filled in by the probe.
+    /// Bytes, filled in by the probe. Only measured on Linux: the anonymous memory of
+    /// all processes below the governor. A page that several processes share after a
+    /// fork is there once, so each counts with its share, see `linux.Use`. Too much
+    /// would be taken for memory that the build has already got, and let others in too
+    /// early. Elsewhere, and for a process that left the tree, it is zero, so a build
+    /// counts with its whole reservation on top of what it uses.
     used: u64 = 0,
 };
 

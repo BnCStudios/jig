@@ -1,25 +1,14 @@
-//! Records passes of a test command under a digest of everything it can read,
-//! so that repeating it without a change needs neither a build nor a run.
+//! Records passes of a test command under a digest of everything it can read, so that
+//! repeating it without a change needs neither a build nor a run. `fingerprint` says what
+//! the digest covers.
 //!
-//! The digest covers the bytes, path, and permissions of every file in the
-//! project tree, not only those in the import graph, because tests also read
-//! fixtures, C headers, and golden files. It also covers the command line, the
-//! working directory, the whole environment passed to the command, and the
-//! identity of its executable and of the compiler behind `zig`. Path
-//! dependencies in `build.zig.zon` and linked directories are followed out of
-//! the tree. A build script or an argument that
-//! names another existing path, outside of the tree or in a directory that is
-//! skipped as build state, makes the command uncacheable, since a skip must
-//! never hide an input that was not hashed.
+//! File and directory times never replace hashing. They only detect that an input was
+//! touched, created, or deleted while the command ran, in which case the pass is not
+//! recorded.
 //!
-//! File and directory times never replace hashing. They only detect that an
-//! input was touched, created, or deleted while the command ran, in which case
-//! the pass is not recorded.
-//!
-//! Not covered: files read from outside the tree that neither `build.zig` nor
-//! the command line names (system headers and libraries, paths computed at run
-//! time), the network, the clock, and the contents of the compiler's `lib`
-//! directory, unless they are passed as inputs.
+//! Not covered unless passed as inputs: files read from outside the tree that neither
+//! `build.zig` nor the command line names (system headers and libraries, paths computed
+//! at run time), the network, the clock, and the compiler's `lib` directory.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -118,6 +107,15 @@ const Entry = struct {
 
 /// Digests every input of the command. After `error.Uncacheable`, `problem`
 /// says why. Everything is allocated in `arena`.
+///
+/// The digest covers the bytes, path, and permissions of every file in the project tree,
+/// not only those in the import graph, because tests also read fixtures, C headers, and
+/// golden files. It also covers the command line, the working directory, the whole
+/// environment passed to the command, and the identity of its executable and of the
+/// compiler behind `zig`. Path dependencies in `build.zig.zon` and linked directories are
+/// followed out of the tree. A build script or an argument that names another existing
+/// path, outside of the tree or in a directory that is skipped as build state, makes the
+/// command uncacheable, since a skip must never hide an input that was not hashed.
 pub fn fingerprint(arena: Allocator, io: Io, dir: Dir, request: *const Request, problem: *[]const u8) Error!Fingerprint {
     var scan: Scan = .{ .arena = arena, .io = io, .dir = dir, .request = request };
     return scan.run() catch |err| switch (err) {

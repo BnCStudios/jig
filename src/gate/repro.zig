@@ -1,18 +1,13 @@
 //! What two clean builds have to agree on, and the receipt for it.
 //!
-//! The receipt is one line of JSON. It holds no time and no absolute path, and the
-//! artifacts are sorted, so the same project, compiler and settings give the same
-//! receipt again. It exists only after a pass.
+//! A pass proves that on this machine, from this source directory, the build gave the
+//! same bytes twice. It does not prove that another machine or a checkout at another path
+//! gives them too, because debug info can hold the path of the source. File modes, times
+//! and empty directories are not compared.
 //!
-//! What a pass proves: on this machine, from this source directory, the build gave
-//! the same bytes twice. It does not prove that another machine or a checkout at
-//! another path gives them too, because debug info can hold the path of the
-//! source. `paths` and `global_cache` say how much the two builds had in common.
-//! File modes, times and empty directories are not compared.
-//!
-//! Zig 0.17.1 itself does not pass in every mode. With `debug` for x86_64-linux,
-//! its own backend lays out even an empty program differently from build to build.
-//! `safe`, `small`, and `debug` with `.use_llvm = true` gave the same bytes.
+//! Zig 0.17.1 itself does not pass in every mode. With `debug` for x86_64-linux, its own
+//! backend lays out even an empty program differently from build to build. `safe`,
+//! `small`, and `debug` with `.use_llvm = true` gave the same bytes.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -62,6 +57,10 @@ pub const Compiler = struct {
     sha256: []const u8,
 };
 
+/// One line of JSON, which exists only after a pass. It holds no time and no absolute
+/// path, and the artifacts are sorted, so the same project, compiler and settings give
+/// the same receipt again. `paths` and `global_cache` say how much the two builds had in
+/// common.
 pub const Receipt = struct {
     schema: u32 = SCHEMA_VERSION,
     /// There is no other: a failure leaves no receipt.

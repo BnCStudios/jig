@@ -1,19 +1,15 @@
-//! Decides who may start. Nothing in here reads a clock, a file or the memory of
-//! the host: all of that is passed in.
+//! Decides who may start. Nothing in here reads a clock, a file or the memory of the
+//! host: all of that is passed in.
 //!
-//! Order: whoever took the lower ticket goes first, and nobody overtakes, also not
-//! a small request that would fit. So a large one waits at most for those before
-//! it. The price is that jobs can stay idle while the first in line needs more.
+//! Whoever took the lower ticket goes first, and nobody overtakes, also not a small
+//! request that would fit. So a large one waits at most for those before it. The price is
+//! that jobs can stay idle while the first in line needs more.
 //!
-//! Memory: a build that was just admitted has not allocated yet, so the memory that
-//! is available now says too much. Every build therefore names what it will need,
-//! and the part of it that it does not use yet is taken off:
+//! A build that was just admitted has not allocated yet, so every build names what it
+//! will need, and the part that it does not use yet is taken off. Unknown use counts as
+//! zero, which can only make others wait longer:
 //!
 //!     available - sum(reserved - used, of each build) - request >= keep_free
-//!
-//! Where the use of a build is not known, it counts as zero. That can only make
-//! others wait longer. A build that uses more than it reserved is seen through
-//! what is available.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;

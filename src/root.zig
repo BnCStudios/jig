@@ -31,6 +31,9 @@ pub const non_zig = @import("non_zig/root.zig");
 /// Checks the files that git tracks by rules that hold for any language.
 pub const repo_check = @import("repo_check/root.zig");
 
+/// Gives a project the tools that it pins, in any language.
+pub const env = @import("env/root.zig");
+
 /// Edits several files at once: checked in memory first, and undone when a file
 /// cannot be written. The receipt lists what could not be undone.
 pub const edit = @import("edit/root.zig");
@@ -70,6 +73,7 @@ test {
     _ = govern;
     _ = non_zig;
     _ = repo_check;
+    _ = env;
     _ = edit;
     _ = codemode;
 }
