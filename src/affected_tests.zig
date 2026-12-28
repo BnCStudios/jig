@@ -1,8 +1,19 @@
 //! Affected-test selection from the module import graph.
 //!
 //! A `Graph` reads every file a test target can reach through `@import` and
-//! `@embedFile`, and gives each target one SHA-256 digest over that set. A
-//! target whose digest matches its last recorded pass can be skipped.
+//! `@embedFile`, and gives each target one SHA-256 digest. A target whose digest
+//! matches its last recorded pass can be skipped.
+//!
+//! With `Granularity.declaration` the digest covers only the declarations that
+//! the tests can reach, as `decl_reach.zig` finds them. It also covers which
+//! file imports which, because the compiler loads and checks a file even if only
+//! dead code imports it. If one of these files does not compile by itself, the
+//! target falls back to `Granularity.file`, which covers every byte of every
+//! file. A `Plan` says so. For declarations, `entry` has to be the root file of
+//! the one module whose tests the target runs: tests in other modules, and
+//! programs that the test builds from the same files, are not seen. An external
+//! package may call the modules of the project, so every public declaration of
+//! them counts for a target that imports one, unless it is a leaf.
 //!
 //! Named imports only have a meaning inside `build.zig`, so the caller maps
 //! them with `addModule` or `addExternal`. A target that reaches an unmapped
@@ -10,13 +21,16 @@
 //! run: a skip must never hide an input that was not hashed.
 //!
 //! Not tracked: files a test opens at run time, environment variables, and
-//! C headers, unless they are passed as modules or inputs.
+//! C headers, unless they are passed as modules or inputs. This includes a
+//! source file that a test reads as text without `@embedFile`.
 //!
-//! All storage is reserved up front by `Graph.create` and `Cache.init`, and
-//! traversal uses worklists instead of recursion.
+//! Storage is reserved up front by `Graph.create` and `Cache.init`, but for the
+//! declarations, which `decl_reach.zig` bounds. Traversal uses worklists instead
+//! of recursion.
 
 const std = @import("std");
 const builtin = @import("builtin");
+const decl_reach = @import("decl_reach.zig");
 const Allocator = std.mem.Allocator;
 const Dir = std.Io.Dir;
 const Io = std.Io;
@@ -33,6 +47,8 @@ pub const MAX_MODULES = 512;
 pub const MAX_INPUTS = 64;
 pub const MAX_BUILD_FILES = 8;
 pub const MAX_SOURCE_BYTES = 4 * 1024 * 1024;
+/// Sources kept for `Granularity.declaration`. Files beyond it are not analyzed.
+pub const MAX_KEPT_SOURCE_BYTES = 128 * 1024 * 1024;
 pub const MAX_CACHE_ENTRIES = 1024;
 pub const MAX_CACHE_BYTES = cache_header.len + MAX_CACHE_ENTRIES * (MAX_NAME_BYTES + digest_hex_bytes + 2);
 
@@ -43,7 +59,7 @@ const digest_hex_bytes = Sha256.digest_length * 2;
 const cache_header = "affected-tests\tv1\n";
 
 /// Bump when the digest input layout changes, so old passes stop matching.
-const digest_layout = "jig affected-tests digest v2";
+const digest_layout = "jig affected-tests digest v3";
 
 /// Names supplied by the compiler, which `Salt` covers.
 const toolchain_modules = [_][]const u8{ "std", "builtin", "root" };
@@ -81,6 +97,13 @@ pub const NodeKind = enum {
 
 const Node = struct {
     kind: NodeKind,
+    /// The source, until its declarations have been read.
+    source: ?[:0]u8 = null,
+    parsed: ?decl_reach.Parsed = null,
+    /// Covers what the file imports, once its declarations have been read.
+    imports: Digest = @splat(0),
+    /// Imports an external package that is not a leaf.
+    has_external: bool = false,
     /// Set on names without a hashed file that prevent a skip.
     needed: bool = false,
     path_len: u16,
@@ -132,6 +155,8 @@ const Module = struct {
     name: Name,
     /// Null for a module declared external.
     node: ?u32,
+    /// External, and imports no module of the project.
+    is_leaf: bool = false,
 };
 
 const Target = struct {
@@ -195,6 +220,8 @@ pub const Reference = struct {
     kind: Kind,
     /// The literal argument. For `embed_computed`, its leading literal, if any.
     text: []const u8,
+    /// Of the `@` in the source.
+    offset: usize = 0,
 
     pub const Kind = enum { import, embed, embed_computed };
 };
@@ -226,13 +253,13 @@ pub const ReferenceIterator = struct {
             const argument = ahead.next();
             if (argument.tag != .string_literal) {
                 if (is_import) continue; // Not valid Zig.
-                return .{ .kind = .embed_computed, .text = "" };
+                return .{ .kind = .embed_computed, .text = "", .offset = token.loc.start };
             }
             const text = try it.parseLiteral(it.source[argument.loc.start..argument.loc.end]) orelse continue;
             const end = ahead.next().tag;
-            if (is_import) return .{ .kind = .import, .text = text };
+            if (is_import) return .{ .kind = .import, .text = text, .offset = token.loc.start };
             const whole = end == .r_paren or end == .comma;
-            return .{ .kind = if (whole) .embed else .embed_computed, .text = text };
+            return .{ .kind = if (whole) .embed else .embed_computed, .text = text, .offset = token.loc.start };
         }
     }
 
@@ -256,6 +283,49 @@ pub const Salt = struct {
     command: []const u8 = "",
 };
 
+/// What a digest covers.
+pub const Granularity = enum {
+    /// Every byte of every file that a target imports or embeds.
+    file,
+    /// The declarations that its tests can reach.
+    declaration,
+};
+
+/// Why a digest covers whole files.
+pub const WideReason = enum {
+    /// The caller asked for it.
+    requested,
+    /// The rules in `decl_reach.zig` are those of the compiler that this tool was
+    /// built with.
+    other_compiler,
+    /// The entry is not a Zig file that can be read.
+    no_source,
+    parse_error,
+    /// A file does not compile, even if nothing in it is used.
+    compile_error,
+    too_large,
+    out_of_memory,
+};
+
+/// The part of the inputs that the digest of a target covers.
+pub const Scope = struct {
+    granularity: Granularity,
+    /// Set for `Granularity.file`.
+    reason: ?WideReason = null,
+    /// The file behind `reason`, or empty.
+    path: []const u8 = "",
+    /// Declarations reached, and in the files that the target imports.
+    decl_count: u32 = 0,
+    decl_total: u32 = 0,
+    /// Files of which more is covered than what is named, because of a computed
+    /// `@field` or `@hasDecl`, or `@src()`.
+    widened_count: u32 = 0,
+    widened_path: []const u8 = "",
+    /// The first file that imports an external package other than a leaf, or
+    /// empty. All public declarations of the modules are then covered.
+    external_path: []const u8 = "",
+};
+
 pub const Graph = struct {
     gpa: Allocator,
     io: Io,
@@ -266,6 +336,19 @@ pub const Graph = struct {
     /// Edge targets. Each node owns one contiguous range.
     edges: []u32,
     edge_count: u32 = 0,
+    /// Where each edge comes from in the source.
+    edge_origins: []EdgeOrigin,
+    /// May be changed until `load`.
+    granularity: Granularity = .declaration,
+    /// Reported for `Granularity.file`.
+    wide_reason: WideReason = .requested,
+    /// Whether several files may be parsed at once, for which `gpa` has to be
+    /// threadsafe.
+    is_threadsafe: bool = false,
+    decls: ?decl_reach.Index = null,
+    closure: ?decl_reach.Closure = null,
+    kept_bytes: usize = 0,
+    is_main: []bool,
     /// Nodes before this index have been read.
     loaded_count: u32 = 0,
     index: std.StringHashMapUnmanaged(u32) = .empty,
@@ -286,12 +369,18 @@ pub const Graph = struct {
     failed_buf: [MAX_PATH_BYTES]u8 = undefined,
     failed_len: usize = 0,
 
+    const EdgeOrigin = struct { offset: u32, kind: decl_reach.FileRef.Kind };
+
     /// `root` must stay open for the lifetime of the graph.
     pub fn create(gpa: Allocator, io: Io, root: Dir) Allocator.Error!Graph {
         const nodes = try gpa.alloc(Node, MAX_FILES);
         errdefer gpa.free(nodes);
         const edges = try gpa.alloc(u32, MAX_EDGES);
         errdefer gpa.free(edges);
+        const edge_origins = try gpa.alloc(EdgeOrigin, MAX_EDGES);
+        errdefer gpa.free(edge_origins);
+        const is_main = try gpa.alloc(bool, MAX_FILES);
+        errdefer gpa.free(is_main);
         const modules = try gpa.alloc(Module, MAX_MODULES);
         errdefer gpa.free(modules);
         const targets = try gpa.alloc(Target, MAX_TARGETS);
@@ -310,6 +399,8 @@ pub const Graph = struct {
             .root = root,
             .nodes = nodes,
             .edges = edges,
+            .edge_origins = edge_origins,
+            .is_main = is_main,
             .modules = modules,
             .targets = targets,
             .source = source,
@@ -321,12 +412,20 @@ pub const Graph = struct {
 
     pub fn destroy(graph: *Graph) void {
         const gpa = graph.gpa;
+        if (graph.closure) |*closure| closure.deinit();
+        if (graph.decls) |*decls| decls.deinit();
+        for (graph.nodes[0..graph.node_count]) |*node| {
+            if (node.parsed) |*parsed| parsed.deinit(gpa);
+            if (node.source) |source| gpa.free(source);
+        }
         graph.index.deinit(gpa);
         gpa.free(graph.seen);
         gpa.free(graph.order);
         gpa.free(graph.source);
         gpa.free(graph.targets);
         gpa.free(graph.modules);
+        gpa.free(graph.is_main);
+        gpa.free(graph.edge_origins);
         gpa.free(graph.edges);
         gpa.free(graph.nodes);
         graph.* = undefined;
@@ -375,6 +474,13 @@ pub const Graph = struct {
     pub fn addExternal(graph: *Graph, name: []const u8) !void {
         assert(graph.loaded_count == 0);
         try graph.appendModule(name, null);
+    }
+
+    /// Like `addExternal`, for a module that imports none of the project, such
+    /// as one with build options.
+    pub fn addLeafExternal(graph: *Graph, name: []const u8) !void {
+        try graph.addExternal(name);
+        graph.modules[graph.module_count - 1].is_leaf = true;
     }
 
     fn appendModule(graph: *Graph, name: []const u8, node: ?u32) !void {
@@ -496,13 +602,17 @@ pub const Graph = struct {
         if (bytes.len > MAX_SOURCE_BYTES) return error.SourceTooLarge;
         Sha256.hash(bytes, &node.digest, .{});
         graph.source[bytes.len] = 0;
+        if (graph.granularity == .declaration and bytes.len <= MAX_KEPT_SOURCE_BYTES - graph.kept_bytes) {
+            node.source = try graph.gpa.dupeSentinel(u8, bytes, 0);
+            graph.kept_bytes += bytes.len;
+        }
         const directory = parentPath(node.path());
         var references: ReferenceIterator = .init(graph.source[0..bytes.len :0]);
         while (try references.next()) |reference| switch (reference.kind) {
-            .import => try graph.addImport(directory, reference.text),
-            .embed => try graph.addEmbed(directory, reference.text),
+            .import => try graph.addImport(directory, reference),
+            .embed => try graph.addEmbed(directory, reference),
             // A literal prefix proves nothing: the rest may hold `..`.
-            .embed_computed => try graph.addEdge(try graph.addUntracked(computed_embed_name)),
+            .embed_computed => try graph.addEdge(try graph.addUntracked(computed_embed_name), reference, .embed),
         };
     }
 
@@ -533,57 +643,63 @@ pub const Graph = struct {
         hasher.final(&node.digest);
     }
 
-    fn addEdge(graph: *Graph, to: u32) Error!void {
+    fn addEdge(graph: *Graph, to: u32, from: Reference, kind: decl_reach.FileRef.Kind) Error!void {
         if (graph.edge_count == graph.edges.len) return error.TooManyEdges;
         graph.edges[graph.edge_count] = to;
+        graph.edge_origins[graph.edge_count] = .{ .offset = @intCast(from.offset), .kind = kind };
         graph.edge_count += 1;
     }
 
-    /// Adds an edge for every mapping of `name`. False when there is none.
-    fn addNamedEdges(graph: *Graph, name: []const u8) Error!bool {
+    /// Adds an edge for every mapping of the name. False when there is none.
+    fn addNamedEdges(graph: *Graph, from: Reference, kind: decl_reach.FileRef.Kind) Error!bool {
         var found = false;
         for (graph.modules[0..graph.module_count]) |*module| {
-            if (!moduleNamesMatch(module.name.slice(), name)) continue;
+            if (!moduleNamesMatch(module.name.slice(), from.text)) continue;
             found = true;
-            if (module.node) |node| try graph.addEdge(node);
+            if (module.node) |node| {
+                try graph.addEdge(node, from, kind);
+            } else if (kind.isImport() and !module.is_leaf) {
+                graph.nodes[graph.loaded_count].has_external = true;
+            }
         }
         return found;
     }
 
-    fn addImport(graph: *Graph, directory: []const u8, text: []const u8) Error!void {
+    fn addImport(graph: *Graph, directory: []const u8, from: Reference) Error!void {
+        const text = from.text;
         for (toolchain_modules) |name| {
             if (std.mem.eql(u8, name, text)) return;
         }
         // Mappings apply to every file, but in the compiler a name is only
         // visible to modules that declare it. Where a name could also be a
         // relative path, depend on both, so neither hides a change in the other.
-        const named = try graph.addNamedEdges(text);
+        const named = try graph.addNamedEdges(from, .import_named);
         const is_path = std.mem.endsWith(u8, text, ".zig") or std.mem.endsWith(u8, text, ".zon");
         if (!is_path) {
-            if (!named) try graph.addEdge(try graph.addUnresolved(text));
+            if (!named) try graph.addEdge(try graph.addUnresolved(text), from, .import_named);
             return;
         }
         var buffer: [MAX_PATH_BYTES]u8 = undefined;
         const path = resolvePath(&buffer, directory, text) catch |err| switch (err) {
-            error.PathOutsideRoot => return graph.addEdge(try graph.addUntracked(text)),
+            error.PathOutsideRoot => return graph.addEdge(try graph.addUntracked(text), from, .import_path),
             else => |e| return e,
         };
-        try graph.addEdge(try graph.addPath(path));
+        try graph.addEdge(try graph.addPath(path), from, .import_path);
     }
 
     /// The relative file comes first. A mapping of the same name is added to it
     /// and never replaces it, see `addImport`.
-    fn addEmbed(graph: *Graph, directory: []const u8, text: []const u8) !void {
+    fn addEmbed(graph: *Graph, directory: []const u8, from: Reference) !void {
         var buffer: [MAX_PATH_BYTES]u8 = undefined;
-        const path = resolvePath(&buffer, directory, text) catch |err| switch (err) {
-            error.PathOutsideRoot => return graph.addEdge(try graph.addUntracked(text)),
+        const path = resolvePath(&buffer, directory, from.text) catch |err| switch (err) {
+            error.PathOutsideRoot => return graph.addEdge(try graph.addUntracked(from.text), from, .embed),
             else => |e| return e,
         };
         const is_file = try graph.isFile(path);
-        if (is_file) try graph.addEdge(try graph.addPath(path));
-        const named = try graph.addNamedEdges(text);
+        if (is_file) try graph.addEdge(try graph.addPath(path), from, .embed);
+        const named = try graph.addNamedEdges(from, .embed);
         // A named module and a missing file look the same here.
-        if (!is_file and !named) try graph.addEdge(try graph.addUnresolved(text));
+        if (!is_file and !named) try graph.addEdge(try graph.addUnresolved(from.text), from, .embed);
     }
 
     const Reach = struct {
@@ -619,6 +735,53 @@ pub const Graph = struct {
     /// `canonicalize` orders `roots` and the modules, so neither discovery order
     /// nor directory order affects the result.
     fn reach(graph: *Graph, roots: []const u32, seed: *const Digest) Reach {
+        const order = graph.collect(roots, .all);
+        var result: Reach = .{ .digest = undefined, .file_count = 0 };
+        var hasher: Sha256 = .init(.{});
+        hashField(&hasher, digest_layout);
+        hasher.update(seed);
+        for (roots) |root| hashField(&hasher, graph.nodes[root].path());
+        for (order) |id| {
+            const node = &graph.nodes[id];
+            hashField(&hasher, @tagName(node.kind));
+            hashField(&hasher, node.path());
+            hasher.update(&node.digest);
+            result.file_count += @intFromBool(node.kind.isHashed());
+        }
+        graph.hashModules(&hasher);
+        hasher.final(&result.digest);
+        return result;
+    }
+
+    /// Pointing a name at another reachable file changes what is compiled.
+    fn hashModules(graph: *const Graph, hasher: *Sha256) void {
+        for (graph.modules[0..graph.module_count]) |*module| {
+            const node = module.node orelse continue;
+            if (!graph.seen[node]) continue;
+            hashField(hasher, module.name.slice());
+            hashField(hasher, graph.nodes[node].path());
+        }
+    }
+
+    const Follow = enum {
+        all,
+        /// What the compiler loads, whatever it analyzes.
+        imports,
+        /// What belongs to the module of the root.
+        import_paths,
+
+        fn includes(follow: Follow, kind: decl_reach.FileRef.Kind) bool {
+            return switch (follow) {
+                .all => true,
+                .imports => kind.isImport(),
+                .import_paths => kind == .import_path,
+            };
+        }
+    };
+
+    /// Marks what is reachable from `roots` in `seen`, and returns it in the
+    /// order of the paths.
+    fn collect(graph: *Graph, roots: []const u32, follow: Follow) []const u32 {
         assert(graph.loaded_count == graph.node_count);
         const seen = graph.seen[0..graph.node_count];
         @memset(seen, false);
@@ -632,8 +795,9 @@ pub const Graph = struct {
         var cursor: u32 = 0;
         while (cursor < count) : (cursor += 1) {
             const node = &graph.nodes[graph.order[cursor]];
-            for (graph.edges[node.edge_first..][0..node.edge_count]) |to| {
-                if (seen[to]) continue;
+            const origins = graph.edge_origins[node.edge_first..][0..node.edge_count];
+            for (graph.edges[node.edge_first..][0..node.edge_count], origins) |to, origin| {
+                if (seen[to] or !follow.includes(origin.kind)) continue;
                 seen[to] = true;
                 graph.order[count] = to;
                 count += 1;
@@ -641,28 +805,7 @@ pub const Graph = struct {
         }
         const order = graph.order[0..count];
         std.sort.heap(u32, order, @as([]const Node, graph.nodes), pathLessThan);
-
-        var result: Reach = .{ .digest = undefined, .file_count = 0 };
-        var hasher: Sha256 = .init(.{});
-        hashField(&hasher, digest_layout);
-        hasher.update(seed);
-        for (roots) |root| hashField(&hasher, graph.nodes[root].path());
-        for (order) |id| {
-            const node = &graph.nodes[id];
-            hashField(&hasher, @tagName(node.kind));
-            hashField(&hasher, node.path());
-            hasher.update(&node.digest);
-            result.file_count += @intFromBool(node.kind.isHashed());
-        }
-        // Pointing a name at another reachable file changes what is compiled.
-        for (graph.modules[0..graph.module_count]) |*module| {
-            const node = module.node orelse continue;
-            if (!seen[node]) continue;
-            hashField(&hasher, module.name.slice());
-            hashField(&hasher, graph.nodes[node].path());
-        }
-        hasher.final(&result.digest);
-        return result;
+        return order;
     }
 
     /// Digests the salt and the files every target depends on, and marks in
@@ -692,40 +835,232 @@ pub const Graph = struct {
 
     /// Decides what to run. The plan borrows names and paths from the graph.
     pub fn makePlan(graph: *Graph, salt: Salt, cache: *const Cache, force_all: bool) Plan {
-        graph.canonicalize();
         var shared_blocked: Blocked = .empty;
-        const seed = graph.seedDigest(salt, &shared_blocked);
+        const seed = graph.startPlan(salt, &shared_blocked);
+        var entries: [MAX_TARGETS]u32 = undefined;
+        for (graph.targets[0..graph.target_count], entries[0..graph.target_count]) |*target, *entry| entry.* = target.node;
+        graph.parseAll(entries[0..graph.target_count]);
         var plan: Plan = .{ .count = graph.target_count };
         for (graph.targets[0..graph.target_count], plan.items[0..plan.count]) |*target, *item| {
-            const reached = graph.reach(&.{target.node}, &seed);
-            var unresolved_count: u32 = 0;
-            var first: ?*const Node = null;
-            for (graph.nodes[0..graph.node_count], 0..) |*node, i| {
-                if (node.kind.isHashed()) continue;
-                if (!graph.seen[i] and !shared_blocked.isSet(i)) continue;
-                node.needed = true;
-                unresolved_count += 1;
-                if (first == null or std.mem.lessThan(u8, node.path(), first.?.path())) first = node;
-            }
-            const reason: Reason = if (force_all)
+            item.* = graph.planTarget(target, &seed, &shared_blocked);
+            item.reason = if (force_all)
                 .forced_all
-            else if (unresolved_count != 0)
+            else if (item.unresolved_count != 0)
                 .unresolved_import
-            else if (cache.get(target.name.slice())) |passed|
-                if (std.mem.eql(u8, &passed, &reached.digest)) .cached else .hash_changed
+            else if (cache.get(item.name)) |passed|
+                if (std.mem.eql(u8, &passed, &item.digest)) .cached else .hash_changed
             else
                 .uncached;
-            item.* = .{
-                .name = target.name.slice(),
-                .entry = graph.nodes[target.node].path(),
-                .digest = reached.digest,
-                .reason = reason,
-                .file_count = reached.file_count,
-                .unresolved_count = unresolved_count,
-                .unresolved_name = if (first) |node| node.displayName() else "",
-            };
         }
         return plan;
+    }
+
+    /// The digest that `makePlan` gives to one target. Null if there is none of
+    /// this name.
+    pub fn targetDigest(graph: *Graph, salt: Salt, name: []const u8) ?Digest {
+        var shared_blocked: Blocked = .empty;
+        const seed = graph.startPlan(salt, &shared_blocked);
+        for (graph.targets[0..graph.target_count]) |*target| {
+            if (!std.mem.eql(u8, target.name.slice(), name)) continue;
+            graph.parseAll(&.{target.node});
+            return graph.planTarget(target, &seed, &shared_blocked).digest;
+        }
+        return null;
+    }
+
+    fn startPlan(graph: *Graph, salt: Salt, shared_blocked: *Blocked) Digest {
+        graph.canonicalize();
+        for (graph.nodes[0..graph.node_count]) |*node| node.needed = false;
+        return graph.seedDigest(salt, shared_blocked);
+    }
+
+    /// Everything about the target but the reason to run it.
+    fn planTarget(graph: *Graph, target: *const Target, seed: *const Digest, shared_blocked: *const Blocked) Item {
+        var item: Item = .{
+            .name = target.name.slice(),
+            .entry = graph.nodes[target.node].path(),
+            .digest = undefined,
+            .reason = .uncached,
+            .file_count = 0,
+            .unresolved_count = 0,
+            .unresolved_name = "",
+        };
+        var blocked: Blocked = .empty;
+        if (graph.reachDecls(target, seed, &item, &blocked)) |failure| {
+            item.scope = failure;
+            const reached = graph.reach(&.{target.node}, seed);
+            item.digest = reached.digest;
+            item.file_count = reached.file_count;
+            for (graph.seen[0..graph.node_count], 0..) |is_seen, i| {
+                if (is_seen) blocked.set(i);
+            }
+        }
+        blocked.setUnion(shared_blocked.*);
+        var first: ?*const Node = null;
+        for (graph.nodes[0..graph.node_count], 0..) |*node, i| {
+            if (node.kind.isHashed() or !blocked.isSet(i)) continue;
+            node.needed = true;
+            item.unresolved_count += 1;
+            if (first == null or std.mem.lessThan(u8, node.path(), first.?.path())) first = node;
+        }
+        if (first) |node| item.unresolved_name = node.displayName();
+        return item;
+    }
+
+    /// Fills in `item` from the declarations that the target reaches, and marks
+    /// the nodes that it depends on in `needed`. Returns why that is impossible,
+    /// or null.
+    fn reachDecls(graph: *Graph, target: *const Target, seed: *const Digest, item: *Item, needed: *Blocked) ?Scope {
+        const entry = &graph.nodes[target.node];
+        if (graph.granularity == .file) return .{ .granularity = .file, .reason = graph.wide_reason };
+        if (entry.kind != .source) return .{ .granularity = .file, .reason = .no_source, .path = entry.path() };
+        const oom: Scope = .{ .granularity = .file, .reason = .out_of_memory };
+        // An error in a file fails the compilation, even if only dead code
+        // imports it.
+        for (graph.collect(&.{target.node}, .imports)) |id| {
+            const reason: WideReason = switch (graph.readDecls(id) catch return oom) {
+                .ok => continue,
+                .not_read => switch (graph.nodes[id].kind) {
+                    .source => .too_large,
+                    else => continue,
+                },
+                .parse_error => .parse_error,
+                .compile_error => .compile_error,
+                .too_large => .too_large,
+            };
+            return .{ .granularity = .file, .reason = reason, .path = graph.nodes[id].path() };
+        }
+        _ = graph.collect(&.{target.node}, .import_paths);
+        @memcpy(graph.is_main[0..graph.node_count], graph.seen[0..graph.node_count]);
+        var scope: Scope = .{ .granularity = .declaration };
+        for (graph.collect(&.{target.node}, .imports)) |id| {
+            if (!graph.nodes[id].has_external) continue;
+            scope.external_path = graph.nodes[id].path();
+            break;
+        }
+        const closure = graph.runClosure(target.node, scope.external_path.len != 0) catch return oom;
+        var hasher: Sha256 = .init(.{});
+        hashField(&hasher, digest_layout);
+        hashField(&hasher, "declarations");
+        hasher.update(seed);
+        hashField(&hasher, entry.path());
+        for (graph.collect(&.{target.node}, .imports)) |id| {
+            const node = &graph.nodes[id];
+            needed.set(id);
+            hashField(&hasher, @tagName(node.kind));
+            hashField(&hasher, node.path());
+            hasher.update(&node.imports);
+            // `.zon` files have no declarations, and are checked as a whole.
+            if (node.kind != .source) {
+                hasher.update(&node.digest);
+                item.file_count += @intFromBool(node.kind.isHashed());
+                continue;
+            }
+            scope.decl_total += graph.decls.?.declCount(id);
+        }
+        graph.hashModules(&hasher);
+        // Embedded files are not imported, so this goes over all of them.
+        for (graph.order[0..graph.node_count], 0..) |*id, i| id.* = @intCast(i);
+        std.sort.heap(u32, graph.order[0..graph.node_count], @as([]const Node, graph.nodes), pathLessThan);
+        for (graph.order[0..graph.node_count]) |id| {
+            const node = &graph.nodes[id];
+            const reached = closure.files[id];
+            if (!reached.by_import and !reached.whole) continue;
+            needed.set(id);
+            hashField(&hasher, node.path());
+            hasher.update(&.{ @intFromBool(reached.by_import), @intFromBool(reached.whole), @intFromBool(graph.is_main[id]) });
+            if (reached.by_import) scope.decl_count += closure.hashFile(id, &hasher);
+            if (reached.whole) {
+                hashField(&hasher, @tagName(node.kind));
+                hasher.update(&node.digest);
+            }
+            // An imported `.zon` file that is also embedded has been counted.
+            const is_counted = graph.seen[id] and node.kind != .source;
+            item.file_count += @intFromBool(node.kind.isHashed() and !is_counted);
+            if (reached.by_import and (reached.whole or reached.by_computed_name)) {
+                if (scope.widened_count == 0) scope.widened_path = node.path();
+                scope.widened_count += 1;
+            }
+        }
+        hasher.final(&item.digest);
+        item.scope = scope;
+        return null;
+    }
+
+    /// Parses what `readDecls` will need for the targets with the entries `roots`.
+    /// It does without for any file that this could not parse.
+    fn parseAll(graph: *Graph, roots: []const u32) void {
+        if (graph.granularity == .file or !graph.is_threadsafe) return;
+        var group: Io.Group = .init;
+        for (graph.collect(roots, .imports)) |id| {
+            const node = &graph.nodes[id];
+            if (node.source != null and node.parsed == null) group.async(graph.io, parseNode, .{ graph.gpa, node });
+        }
+        // All tasks are done, even if this was canceled.
+        group.await(graph.io) catch {};
+    }
+
+    fn parseNode(gpa: Allocator, node: *Node) void {
+        node.parsed = decl_reach.Parsed.init(gpa, node.source.?) catch null;
+    }
+
+    /// Reads the declarations of a file the first time that a target needs it.
+    fn readDecls(graph: *Graph, id: u32) Allocator.Error!decl_reach.Status {
+        if (graph.decls == null) graph.decls = try .init(graph.gpa, graph.node_count);
+        const decls = &graph.decls.?;
+        const node = &graph.nodes[id];
+        const source = node.source orelse return decls.files[id].status;
+        // One closure has room for everything read so far.
+        if (graph.closure) |*closure| closure.deinit();
+        graph.closure = null;
+        var refs: std.ArrayList(decl_reach.FileRef) = .empty;
+        defer refs.deinit(graph.gpa);
+        try refs.ensureTotalCapacity(graph.gpa, node.edge_count);
+        const origins = graph.edge_origins[node.edge_first..][0..node.edge_count];
+        for (graph.edges[node.edge_first..][0..node.edge_count], origins) |to, origin| {
+            refs.appendAssumeCapacity(.{ .offset = origin.offset, .file = to, .kind = origin.kind });
+        }
+        if (node.parsed == null) node.parsed = try .init(graph.gpa, source);
+        const status = try decls.addFile(id, &node.parsed.?, refs.items);
+        node.imports = graph.importDigest(refs.items);
+        node.parsed.?.deinit(graph.gpa);
+        node.parsed = null;
+        graph.gpa.free(source);
+        node.source = null;
+        return status;
+    }
+
+    /// Uses what `collect` has marked last.
+    fn runClosure(graph: *Graph, entry: u32, has_external: bool) Allocator.Error!*const decl_reach.Closure {
+        if (graph.closure == null) graph.closure = try .init(graph.gpa, &graph.decls.?);
+        const closure = &graph.closure.?;
+        try closure.start(entry, graph.is_main[0..graph.node_count]);
+        if (has_external) for (graph.modules[0..graph.module_count]) |*module| {
+            const node = module.node orelse continue;
+            if (graph.seen[node]) try closure.expose(node);
+        };
+        try closure.finish();
+        return closure;
+    }
+
+    /// Covers which files a file imports. A new import can break the build, even
+    /// in dead code: the file can be missing, or belong to another module.
+    /// Sorts `refs`.
+    fn importDigest(graph: *const Graph, refs: []decl_reach.FileRef) Digest {
+        std.mem.sortUnstable(decl_reach.FileRef, refs, @as([]const Node, graph.nodes), struct {
+            fn lessThan(nodes: []const Node, a: decl_reach.FileRef, b: decl_reach.FileRef) bool {
+                if (a.kind != b.kind) return @backingInt(a.kind) < @backingInt(b.kind);
+                return pathLessThan(nodes, a.file, b.file);
+            }
+        }.lessThan);
+        var hasher: Sha256 = .init(.{});
+        for (refs, 0..) |*ref, i| {
+            if (!ref.kind.isImport()) continue;
+            if (i != 0 and refs[i - 1].file == ref.file and refs[i - 1].kind == ref.kind) continue;
+            hashField(&hasher, @tagName(ref.kind));
+            hashField(&hasher, graph.nodes[ref.file].path());
+        }
+        return hasher.finalResult();
     }
 
     /// Finds the files behind one target, or behind the inputs and build files
@@ -754,6 +1089,16 @@ pub const Graph = struct {
     /// `path` is relative to the root, as returned by `resolvePath`.
     pub fn isReached(graph: *const Graph, path: []const u8) bool {
         return graph.seen[graph.index.get(path) orelse return false];
+    }
+
+    /// The first name without a hashed file that is reached, or null.
+    pub fn reachedUnresolved(graph: *const Graph) ?[]const u8 {
+        var first: ?*const Node = null;
+        for (graph.nodes[0..graph.node_count], graph.seen[0..graph.node_count]) |*node, is_seen| {
+            if (!is_seen or node.kind.isHashed()) continue;
+            if (first == null or std.mem.lessThan(u8, node.path(), first.?.path())) first = node;
+        }
+        return if (first) |node| node.displayName() else null;
     }
 
     pub fn reachedFiles(graph: *const Graph) ReachedIterator {
@@ -839,6 +1184,7 @@ pub const Item = struct {
     unresolved_count: u32,
     /// The first unresolved name, or empty.
     unresolved_name: []const u8,
+    scope: Scope = .{ .granularity = .file },
 
     pub fn action(item: *const Item) Action {
         return item.reason.action();
@@ -877,6 +1223,16 @@ pub const Plan = struct {
             });
             if (item.unresolved_count != 0) {
                 try writer.print(" unresolved={d} first={s}", .{ item.unresolved_count, item.unresolved_name });
+            }
+            const scope = &item.scope;
+            try writer.print(" scope={t}", .{scope.granularity});
+            if (scope.reason) |reason| {
+                try writer.print(" why={t}", .{reason});
+                if (scope.path.len != 0) try writer.print(" at={s}", .{scope.path});
+            } else if (scope.granularity == .declaration) {
+                try writer.print(" decls={d}/{d}", .{ scope.decl_count, scope.decl_total });
+                if (scope.external_path.len != 0) try writer.print(" external={s}", .{scope.external_path});
+                if (scope.widened_count != 0) try writer.print(" widened={d} at={s}", .{ scope.widened_count, scope.widened_path });
             }
             try writer.writeByte('\n');
         }
@@ -1025,7 +1381,13 @@ pub const StepOptions = struct {
     targets: []const NamedPath = &.{},
     modules: []const NamedPath = &.{},
     externals: []const []const u8 = &.{},
+    /// Externals that import no module of this project, such as build options.
+    /// Targets that import only these depend on fewer declarations.
+    leaf_externals: []const []const u8 = &.{},
     inputs: []const []const u8 = &.{},
+    /// What has to change for a target to run again. For `.declaration`, each
+    /// target has to be the root file of the module whose tests it runs.
+    granularity: Granularity = .declaration,
 };
 
 /// For `build.zig`: adds a step that runs `cli`, the affected-tests executable,
@@ -1050,38 +1412,48 @@ pub fn addTestAffectedRun(b: *std.Build, cli: *std.Build.Step.Compile, options: 
     for (options.targets) |target| run.addArgs(&.{ "--target", b.fmt("{s}={s}", .{ target.name, target.path }) });
     for (options.modules) |module| run.addArgs(&.{ "--module", b.fmt("{s}={s}", .{ module.name, module.path }) });
     for (options.externals) |name| run.addArgs(&.{ "--external", name });
+    for (options.leaf_externals) |name| run.addArgs(&.{ "--leaf-external", name });
     for (options.inputs) |path| run.addArgs(&.{ "--input", path });
+    if (options.granularity != .declaration) run.addArgs(&.{ "--granularity", @tagName(options.granularity) });
     return run;
 }
 
 const testing = std.testing;
-const test_salt: Salt = .{ .compiler = "a" };
+pub const test_salt: Salt = .{ .compiler = "a" };
 
-const TestRepo = struct {
+test {
+    _ = @import("decl_reach_test.zig");
+}
+
+/// Also for `decl_reach_test.zig`.
+pub const TestRepo = struct {
     tmp: testing.TmpDir,
+    /// The tests in this file are about whole files, unless they say otherwise.
+    granularity: Granularity = .file,
 
-    const File = struct { []const u8, []const u8 };
+    pub const File = struct { []const u8, []const u8 };
 
-    fn init(files: []const File) !TestRepo {
+    pub fn init(files: []const File) !TestRepo {
         var repo: TestRepo = .{ .tmp = testing.tmpDir(.{}) };
         errdefer repo.tmp.cleanup();
         for (files) |file| try repo.write(file[0], file[1]);
         return repo;
     }
 
-    fn deinit(repo: *TestRepo) void {
+    pub fn deinit(repo: *TestRepo) void {
         repo.tmp.cleanup();
     }
 
-    fn write(repo: *TestRepo, path: []const u8, bytes: []const u8) !void {
+    pub fn write(repo: *TestRepo, path: []const u8, bytes: []const u8) !void {
         if (std.fs.path.dirname(path)) |parent| try repo.tmp.dir.createDirPath(testing.io, parent);
         try repo.tmp.dir.writeFile(testing.io, .{ .sub_path = path, .data = bytes });
     }
 
     /// A loaded graph with each name in `packages` mapped to `<name>/root.zig`.
-    fn graph(repo: *TestRepo, packages: []const []const u8) !Graph {
+    pub fn graph(repo: *TestRepo, packages: []const []const u8) !Graph {
         var result: Graph = try .create(testing.allocator, testing.io, repo.tmp.dir);
         errdefer result.destroy();
+        result.granularity = repo.granularity;
         for (packages) |name| {
             var buffer: [MAX_PATH_BYTES]u8 = undefined;
             try result.addTarget(name, try std.fmt.bufPrint(&buffer, "{s}/root.zig", .{name}));
@@ -1252,6 +1624,7 @@ test "an unmapped named import always runs until it is mapped or declared" {
 
     var mapped: Graph = try .create(testing.allocator, testing.io, repo.tmp.dir);
     defer mapped.destroy();
+    mapped.granularity = .file;
     try mapped.addTarget("a", "a/root.zig");
     try mapped.addModule("options", "gen.zig");
     try repo.write("a/root.zig", "const x = @import(\"options\"); const y = @import(\"pinned\");");
