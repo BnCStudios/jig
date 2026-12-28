@@ -131,6 +131,11 @@ pub fn build(b: *std.Build) void {
         "--exempt", "src/lane/run.zig",
         "--exempt", "src/lane/shim.zig",
         "--exempt", "src/lane/stage.zig",
+        "--exempt", "src/govern/child.zig",
+        "--exempt", "src/govern/cli.zig",
+        "--exempt", "src/govern/probe.zig",
+        "--exempt", "src/govern/run.zig",
+        "--exempt", "src/govern/store.zig",
     });
     // `jig wrap` takes the place of `zig`, so it has no options of its own.
     run_static_check.addArgs(&.{
@@ -138,6 +143,11 @@ pub fn build(b: *std.Build) void {
         "--allow-env", "JIG_WRAP_CHAIN",
         "--allow-env", "JIG_WRAP_CONFIG",
         "--allow-env", "JIG_WRAP_QUIET",
+        // How `jig govern` finds the others, and tells its command what it got.
+        "--allow-env", "JIG_GOVERN_DIR",
+        "--allow-env", "JIG_GOVERN_GRANT",
+        "--allow-env", "JIG_GOVERN_JOBS",
+        "--allow-env", "JIG_GOVERN_MEMORY",
     });
     run_static_check.addPassthruArgs();
 
@@ -287,6 +297,35 @@ pub fn build(b: *std.Build) void {
     const lane_test_step = b.step("test-lane", "Run only the tests of `jig lane` in real git repositories");
     lane_test_step.dependOn(&run_lane_tests.step);
 
+    // These run `jig govern` in many processes at once. Most go through a program
+    // that is the same command line with a made-up amount of memory.
+    const govern_probe = b.addExecutable(.{
+        .name = "govern-probe",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/govern/probe_fixture.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "jig", .module = mod }},
+        }),
+    });
+    const govern_paths = b.addOptions();
+    govern_paths.addOptionPath("jig", jig.getEmittedBin());
+    govern_paths.addOptionPath("probe", govern_probe.getEmittedBin());
+    const govern_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/govern/e2e_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    govern_tests.root_module.addOptions("paths", govern_paths);
+    const run_govern_tests = b.addRunArtifact(govern_tests);
+    run_govern_tests.setCwd(b.path("."));
+    // They are about timing, so a result of yesterday says little.
+    run_govern_tests.has_side_effects = true;
+    const govern_test_step = b.step("test-govern", "Run only the tests of `jig govern` in several processes");
+    govern_test_step.dependOn(&run_govern_tests.step);
+
     // These run the built `jig` and `affected-tests` on small projects.
     const codemode_paths = b.addOptions();
     codemode_paths.addOptionPath("jig", jig.getEmittedBin());
@@ -348,6 +387,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_non_zig.step);
     test_step.dependOn(wrap_test_step);
     test_step.dependOn(lane_test_step);
+    test_step.dependOn(govern_test_step);
     test_step.dependOn(codemode_test_step);
 
     // The example is a package of its own, as a project with a contract would be.
@@ -431,6 +471,7 @@ pub fn build(b: *std.Build) void {
     portable_test_step.dependOn(&run_jig_cli_tests.step);
     portable_test_step.dependOn(&run_non_zig_cli_tests.step);
     portable_test_step.dependOn(lane_test_step);
+    portable_test_step.dependOn(govern_test_step);
     portable_test_step.dependOn(&run_portable_tests.step);
     portable_test_step.dependOn(codemode_test_step);
 

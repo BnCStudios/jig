@@ -41,6 +41,9 @@ pub const wrap = @import("wrap/root.zig");
 /// Runs a command in a workspace of its own, and leaves a receipt.
 pub const lane = @import("lane/root.zig");
 
+/// Lets commands wait until the host has the jobs and the memory for them.
+pub const govern = @import("govern/root.zig");
+
 /// Builds without network or stray writes, and dependency audits.
 pub const sandbox = @import("sandbox/root.zig");
 
@@ -56,6 +59,7 @@ test {
     _ = sandbox;
     _ = wrap;
     _ = lane;
+    _ = govern;
     _ = non_zig;
     _ = edit;
     _ = codemode;
