@@ -7,10 +7,13 @@ const std = @import("std");
 const builtin = @import("builtin");
 const affected_tests = @import("affected_tests.zig");
 const compiler_ns = @import("test_loop/compiler.zig");
+const decl_reach = @import("decl_reach.zig");
+const decl_reach_oracle = @import("decl_reach_oracle.zig");
 const test_deps_graph = @import("test_deps_graph.zig");
 const Allocator = std.mem.Allocator;
 const Cache = affected_tests.Cache;
 const Compiler = compiler_ns.Compiler;
+const Coupled = @import("decl_reach_test.zig").Coupled;
 const Dir = std.Io.Dir;
 const Graph = affected_tests.Graph;
 const Io = std.Io;
@@ -48,8 +51,18 @@ const usage =
     \\                            may be given several files
     \\  --external <name>         Named import covered by build.zig or
     \\                            build.zig.zon, repeatable
+    \\  --leaf-external <name>    The same for one that imports no module of this
+    \\                            repository, such as build options. Any other
+    \\                            external could call everything public
     \\  --input <path>            File every target depends on, repeatable
     \\                            (build.zig and build.zig.zon always are)
+    \\  --granularity <g>         What a target depends on (default: declaration if
+    \\                            the command is a plain {zig} test {entry}, or file)
+    \\                              declaration  what its tests can reach in the
+    \\                                           files it imports. The entry has to
+    \\                                           be the root file of the module
+    \\                                           that the command tests
+    \\                              file         every byte of these files
     \\  --all                     Run every target
     \\  --dry-run                 Print the plan only
     \\  --record-pass <name>      Record a pass without running, repeatable
@@ -103,6 +116,7 @@ pub const Options = struct {
     targets: BoundedList(NamedPath, affected_tests.MAX_TARGETS) = .{},
     modules: BoundedList(NamedPath, affected_tests.MAX_MODULES) = .{},
     externals: BoundedList([]const u8, affected_tests.MAX_MODULES) = .{},
+    leaf_externals: BoundedList([]const u8, affected_tests.MAX_MODULES) = .{},
     inputs: BoundedList([]const u8, affected_tests.MAX_INPUTS) = .{},
     record: BoundedList([]const u8, affected_tests.MAX_TARGETS) = .{},
     all: bool = false,
@@ -112,6 +126,8 @@ pub const Options = struct {
     optimize: []const u8 = "debug",
     zig: []const u8 = "zig",
     format: Format = .text,
+    /// Null decides by the command, see `testsOnlyEntry`.
+    granularity: ?affected_tests.Granularity = null,
     test_deps_graph: ?[]const u8 = null,
     test_deps_revision: ?[]const u8 = null,
     test_deps_target: ?[]const u8 = null,
@@ -147,12 +163,14 @@ pub const Options = struct {
                 @"--target",
                 @"--module",
                 @"--external",
+                @"--leaf-external",
                 @"--input",
                 @"--record-pass",
                 @"--exec",
                 @"--optimize",
                 @"--zig",
                 @"--format",
+                @"--granularity",
                 @"--test-deps-graph",
                 @"--test-deps-revision",
                 @"--test-deps-target",
@@ -168,12 +186,15 @@ pub const Options = struct {
                 .@"--target" => try options.targets.append(try parseNamedPath(value)),
                 .@"--module" => try options.modules.append(try parseNamedPath(value)),
                 .@"--external" => try options.externals.append(value),
+                .@"--leaf-external" => try options.leaf_externals.append(value),
                 .@"--input" => try options.inputs.append(value),
                 .@"--record-pass" => try options.record.append(value),
                 .@"--exec" => options.exec = value,
                 .@"--optimize" => options.optimize = value,
                 .@"--zig" => options.zig = value,
                 .@"--format" => options.format = std.meta.stringToEnum(Format, value) orelse
+                    return error.InvalidValue,
+                .@"--granularity" => options.granularity = std.meta.stringToEnum(affected_tests.Granularity, value) orelse
                     return error.InvalidValue,
                 .@"--test-deps-graph" => options.test_deps_graph = value,
                 .@"--test-deps-revision" => options.test_deps_revision = value,
@@ -202,6 +223,23 @@ pub const Options = struct {
     }
 
     /// Whether the command runs the compiler that `--zig` names.
+    /// Whether the command is known to test the module of the entry and no other.
+    /// A step of a build script can do anything, and so can an option that is not
+    /// known here: it may take `{entry}` as its value.
+    fn testsOnlyEntry(options: *const Options) bool {
+        const Word = enum { @"{entry}", @"{test_filters}", @"-O", @"-O{optimize}", @"-lc" };
+        var words = std.mem.tokenizeScalar(u8, options.exec, ' ');
+        if (!std.mem.eql(u8, words.next() orelse return false, "{zig}")) return false;
+        if (!std.mem.eql(u8, words.next() orelse return false, "test")) return false;
+        var has_entry = false;
+        while (words.next()) |text| switch (std.meta.stringToEnum(Word, text) orelse return false) {
+            .@"{entry}" => has_entry = true,
+            .@"-O" => if (!std.mem.eql(u8, words.next() orelse return false, "{optimize}")) return false,
+            .@"{test_filters}", .@"-O{optimize}", .@"-lc" => {},
+        };
+        return has_entry;
+    }
+
     fn usesCompiler(options: *const Options) bool {
         return std.mem.indexOf(u8, options.exec, "{zig}") != null;
     }
@@ -306,6 +344,9 @@ const Tool = struct {
     root: Dir,
     out: *Writer,
     err: *Writer,
+    /// Whether declarations mean the same to the compiler as to this tool. The
+    /// rules for them are not a stable part of the language.
+    knows_compiler: bool = true,
 
     fn openGraph(tool: *const Tool) !Graph {
         var graph: Graph = try .create(tool.gpa, tool.io, tool.root);
@@ -319,10 +360,22 @@ const Tool = struct {
 
     fn fillGraph(tool: *const Tool, graph: *Graph) !void {
         const options = tool.options;
+        graph.is_threadsafe = true; // As `runWithArgs` asks for.
+        if (options.granularity) |granularity| {
+            graph.granularity = granularity;
+        } else if (!options.testsOnlyEntry()) {
+            graph.granularity = .file;
+            graph.wide_reason = .unknown_command;
+        }
+        if (!tool.knows_compiler and graph.granularity == .declaration) {
+            graph.granularity = .file;
+            graph.wide_reason = .other_compiler;
+        }
         for (options.targets.slice()) |target| try graph.addTarget(target.name, target.path);
         try tool.discover(graph, options.targets.len == 0);
         for (options.modules.slice()) |module| try graph.addModule(module.name, module.path);
         for (options.externals.slice()) |name| try graph.addExternal(name);
+        for (options.leaf_externals.slice()) |name| try graph.addLeafExternal(name);
         for (build_paths) |path| {
             graph.addBuildFile(path) catch |err| switch (err) {
                 error.EntryNotFound => {},
@@ -371,7 +424,7 @@ const Tool = struct {
         };
     }
 
-    fn run(tool: *const Tool) !u8 {
+    fn run(tool: *Tool) !u8 {
         const options = tool.options;
         var arena: std.heap.ArenaAllocator = .init(tool.gpa);
         defer arena.deinit();
@@ -383,6 +436,7 @@ const Tool = struct {
             return 2;
         }
         const compiler: ?Compiler = if (uses_compiler) try tool.locateCompiler(arena.allocator()) else null;
+        if (compiler) |*c| tool.knows_compiler = std.mem.eql(u8, c.version, builtin.zig_version_string);
         const digest: ?compiler_ns.Digest = if (compiler) |*c| try c.digest(tool.io) else null;
         const salt = options.salt(if (digest) |*d| d else "");
         var cache: Cache = try .init(tool.gpa);
@@ -526,11 +580,8 @@ const Tool = struct {
             else => |e| return e,
         };
         defer graph.destroy();
-        var empty: Cache = try .init(tool.gpa);
-        defer empty.deinit();
-        const plan = graph.makePlan(salt, &empty, false);
-        const now = plan.find(item.name) orelse return false;
-        return std.mem.eql(u8, &now.digest, &item.digest);
+        const now = graph.targetDigest(salt, item.name) orelse return false;
+        return std.mem.eql(u8, &now, &item.digest);
     }
 
     /// Nor may a compiler that was replaced in the meantime be the one it ran.
@@ -761,6 +812,9 @@ const DepsSelector = struct {
             return s.fail(error.AmbiguousTarget, "use --test-deps-target");
         s.item = item;
         if (item.unresolved_count != 0) return s.fail(error.UnresolvedImport, item.unresolved_name);
+        // This works with whole files, of which the item may need only a part.
+        s.graph.markReached(.{ .target = item.name });
+        if (s.graph.reachedUnresolved()) |name| return s.fail(error.UnresolvedImport, name);
 
         const io = s.tool.io;
         const bytes = s.tool.root.readFileAlloc(io, s.graph_path, s.arena, .limited(test_deps_graph.MAX_GRAPH_BYTES + 1)) catch |err| switch (err) {
@@ -997,6 +1051,14 @@ fn writeJson(out: *Writer, plan: *const Plan, outcomes: []const Outcome, report:
             .digest = @as([]const u8, &digest),
             .file_count = item.file_count,
             .unresolved_count = item.unresolved_count,
+            .scope = item.scope.granularity,
+            .scope_reason = item.scope.reason,
+            .scope_path = item.scope.path,
+            .decl_count = item.scope.decl_count,
+            .decl_total = item.scope.decl_total,
+            .widened_count = item.scope.widened_count,
+            .widened_path = item.scope.widened_path,
+            .external_path = item.scope.external_path,
             .status = outcome.status,
             .milliseconds = outcome.milliseconds,
         });
@@ -1011,6 +1073,7 @@ fn writeJson(out: *Writer, plan: *const Plan, outcomes: []const Outcome, report:
 }
 
 /// Runs the tool and returns its exit code. `args` excludes the program name.
+/// `gpa` has to be threadsafe.
 pub fn runWithArgs(gpa: Allocator, io: Io, args: []const []const u8, out: *Writer, err: *Writer) !u8 {
     const options = try gpa.create(Options);
     defer gpa.destroy(options);
@@ -1029,7 +1092,7 @@ pub fn runWithArgs(gpa: Allocator, io: Io, args: []const []const u8, out: *Write
         return 2;
     };
     defer root.close(io);
-    const tool: Tool = .{ .gpa = gpa, .io = io, .options = options, .root = root, .out = out, .err = err };
+    var tool: Tool = .{ .gpa = gpa, .io = io, .options = options, .root = root, .out = out, .err = err };
     return tool.run() catch |run_error| {
         if (run_error != error.Reported) try err.print("error: {t}\n", .{run_error});
         return 2;
@@ -1057,6 +1120,9 @@ const TestRun = struct {
     tmp: testing.TmpDir,
     out: Writer.Allocating,
     err: Writer.Allocating,
+    /// Most of these tests edit files that hold no tests, so they are about
+    /// whole files. Null for the default.
+    granularity: ?[]const u8 = "file",
 
     fn init() !TestRun {
         var self: TestRun = .{
@@ -1088,13 +1154,17 @@ const TestRun = struct {
     fn call(self: *TestRun, args: []const []const u8) !u8 {
         var root_buffer: [256]u8 = undefined;
         const root = try std.fmt.bufPrint(&root_buffer, ".zig-cache/tmp/{s}", .{&self.tmp.sub_path});
-        var all: [16][]const u8 = undefined;
-        all[0] = "--root";
-        all[1] = root;
-        @memcpy(all[2..][0..args.len], args);
+        var all: [20][]const u8 = undefined;
+        all[0..2].* = .{ "--root", root };
+        var count: usize = 2;
+        if (self.granularity) |granularity| {
+            all[2..4].* = .{ "--granularity", granularity };
+            count = 4;
+        }
+        @memcpy(all[count..][0..args.len], args);
         self.out.clearRetainingCapacity();
         self.err.clearRetainingCapacity();
-        return runWithArgs(testing.allocator, testing.io, all[0 .. args.len + 2], &self.out.writer, &self.err.writer);
+        return runWithArgs(testing.allocator, testing.io, all[0 .. count + args.len], &self.out.writer, &self.err.writer);
     }
 
     fn expectOutput(self: *TestRun, text: []const u8) !void {
@@ -1260,6 +1330,215 @@ test "explicit targets still resolve discovered packages" {
     try t.expectOutput("run  only                     uncached          files=2");
     try testing.expectEqual(2, try t.call(&.{ "--dry-run", "--target", "only=none.zig" }));
     try testing.expect(std.mem.indexOf(u8, t.err.written(), "EntryNotFound") != null);
+}
+
+test "only a command that tests the entry alone gets declarations by default" {
+    var t: TestRun = try .init();
+    defer t.deinit();
+    t.granularity = null;
+    try t.write("src/root.zig", "test {}\n");
+    try testing.expectEqual(0, try t.call(&.{"--dry-run"}));
+    try t.expectOutput(" scope=declaration ");
+    try testing.expectEqual(0, try t.call(&.{ "--dry-run", "--exec", "{zig} test -lc {entry}" }));
+    try t.expectOutput(" scope=declaration ");
+    // Such a step can test other modules, or run programs.
+    for ([_][]const u8{ "{zig} build test-{name}", "{zig} build test {entry}", "{zig} test src/all.zig", "./test {entry}", "{zig} test --test-filter {entry} src/all.zig", "{zig} test src/all.zig {entry}" }) |exec| {
+        try testing.expectEqual(0, try t.call(&.{ "--dry-run", "--exec", exec }));
+        try t.expectOutput(" scope=file why=unknown_command\n");
+    }
+    // The caller knows better.
+    try testing.expectEqual(0, try t.call(&.{ "--dry-run", "--exec", "{zig} build test-{name}", "--granularity", "declaration" }));
+    try t.expectOutput(" scope=declaration ");
+}
+
+test "a pass outlives edits that its tests cannot reach" {
+    var t: TestRun = try .init();
+    defer t.deinit();
+    t.granularity = "declaration";
+    try t.write("packages/app/root.zig", "const c = @import(\"core_io\"); test { c.used(); }\n");
+    try t.write("packages/core-io/root.zig", "pub fn used() void {}\npub fn unused() void {}\n");
+    try testing.expectEqual(0, try t.call(&.{ "--exec", pass_exec }));
+    try t.expectOutput("result: 3 run, 0 failed, 0 skipped");
+    try t.expectOutput(" scope=declaration decls=3/4\n");
+    try t.write("packages/core-io/root.zig", "pub fn used() void {}\npub fn unused() void { used(); }\n");
+    try testing.expectEqual(0, try t.call(&.{ "--exec", pass_exec }));
+    try t.expectOutput("result: 0 run, 0 failed, 3 skipped");
+    try t.write("packages/core-io/root.zig", "pub fn used() void { return; }\npub fn unused() void { used(); }\n");
+    try testing.expectEqual(0, try t.call(&.{ "--exec", pass_exec, "--format", "json" }));
+    const Document = struct {
+        run_count: u32,
+        targets: []const struct {
+            name: []const u8,
+            action: []const u8,
+            scope: []const u8,
+            scope_reason: ?[]const u8,
+            scope_path: []const u8,
+            decl_count: u32,
+            decl_total: u32,
+        },
+    };
+    const parsed = try std.json.parseFromSlice(Document, testing.allocator, t.out.written(), .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    try testing.expectEqual(1, parsed.value.run_count);
+    const app = parsed.value.targets[0];
+    try testing.expectEqualStrings("run", app.action);
+    try testing.expectEqualStrings("declaration", app.scope);
+    try testing.expectEqual(null, app.scope_reason);
+    try testing.expectEqual(4, app.decl_total);
+
+    // An error that the compiler reports for the file, used or not.
+    try t.write("packages/core-io/root.zig", "pub fn used() void { return; }\npub fn unused() void { const x = 1; }\n");
+    try testing.expectEqual(0, try t.call(&.{ "--exec", pass_exec, "--dry-run" }));
+    try t.expectOutput(" scope=file why=compile_error at=packages/core-io/root.zig\n");
+    try t.expectOutput("plan: 3 targets, 2 run, 1 skip");
+    // An external package can call what no code here does, but a leaf cannot.
+    try t.write("packages/app/root.zig", "const c = @import(\"core_io\"); const e = @import(\"e\"); test { c.used(); _ = e; }\n");
+    try t.write("packages/core-io/root.zig", "pub fn used() void { return; }\npub fn unused() void {}\n");
+    try testing.expectEqual(0, try t.call(&.{ "--exec", pass_exec, "--dry-run", "--external", "e" }));
+    try t.expectOutput(" scope=declaration decls=5/5 external=packages/app/root.zig\n");
+    try testing.expectEqual(0, try t.call(&.{ "--exec", pass_exec, "--dry-run", "--leaf-external", "e" }));
+    try t.expectOutput(" scope=declaration decls=4/5\n");
+    try t.write("packages/app/root.zig", "const c = @import(\"core_io\"); test { c.used(); }\n");
+    // The other granularity has passes of its own.
+    try t.write("packages/core-io/root.zig", "pub fn used() void { return; }\npub fn unused() void {}\n");
+    try testing.expectEqual(0, try t.call(&.{ "--exec", pass_exec, "--dry-run" }));
+    try t.expectOutput("plan: 3 targets, 0 run, 3 skip");
+    try testing.expectEqual(0, try t.call(&.{ "--exec", pass_exec, "--dry-run", "--granularity", "file" }));
+    try t.expectOutput("plan: 3 targets, 3 run, 0 skip");
+    try t.expectOutput(" scope=file why=requested\n");
+    try testing.expectEqual(2, try t.call(&.{ "--granularity", "line" }));
+}
+
+test "declarations are not trusted for a compiler of another version" {
+    // The stand-in compiler is a shell script.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var t: TestRun = try .init();
+    defer t.deinit();
+    t.granularity = null;
+    try writeCompiler(&t, "other", "other", "1.0.0", "true");
+    try testing.expectEqual(0, try t.call(&.{ "--zig", "./other", "--dry-run" }));
+    try t.expectOutput(" scope=file why=other_compiler\n");
+}
+
+test "the names that std looks up in the root file are known" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    // Not `.cwd()`, in which macOS cannot start a program.
+    var cwd = try Dir.cwd().openDir(testing.io, ".", .{});
+    defer cwd.close(testing.io);
+    const compiler = try compiler_ns.locate(arena.allocator(), testing.io, .{ .zig = "zig", .dir = cwd });
+    const path = try std.fs.path.join(arena.allocator(), &.{ compiler.lib_dir, "std" });
+    var dir = try Dir.cwd().openDir(testing.io, path, .{ .iterate = true });
+    defer dir.close(testing.io);
+    var walker = try dir.walk(testing.allocator);
+    defer walker.deinit();
+    var found_count: usize = 0;
+    while (try walker.next(testing.io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".zig")) continue;
+        // The root file of a build script is never that of a test.
+        if (std.mem.eql(u8, entry.path, "Build.zig")) continue;
+        const source = try entry.dir.readFileAllocOptions(testing.io, entry.basename, testing.allocator, .limited(1 << 26), .of(u8), 0);
+        defer testing.allocator.free(source);
+        if (std.mem.indexOf(u8, source, "= @import(\"root\")") == null) continue;
+        var tokenizer: std.zig.Tokenizer = .init(source);
+        // `root.name` and `(root, "name"`
+        var before: [2]std.zig.Token = @splat(.{ .tag = .eof, .loc = .{ .start = 0, .end = 0 } });
+        while (true) {
+            const token = tokenizer.next();
+            if (token.tag == .eof) break;
+            const text = source[token.loc.start..token.loc.end];
+            const is_root = before[0].tag == .identifier and
+                std.mem.eql(u8, source[before[0].loc.start..before[0].loc.end], "root");
+            const name = if (!is_root)
+                null
+            else if (before[1].tag == .period and token.tag == .identifier)
+                text
+            else if (before[1].tag == .comma and token.tag == .string_literal)
+                text[1 .. text.len - 1]
+            else
+                null;
+            before = .{ before[1], token };
+            const wanted = name orelse continue;
+            found_count += 1;
+            for (decl_reach.root_names) |known| {
+                if (std.mem.eql(u8, known, wanted)) break;
+            } else {
+                std.debug.print("{s} in {s}\n", .{ wanted, entry.path });
+                return error.UnknownRootName;
+            }
+        }
+    }
+    try testing.expect(found_count > 20);
+}
+
+test "this repository: declarations are a part of the files" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var cache: Cache = try .init(testing.allocator);
+    defer cache.deinit();
+    for ([_][]const u8{ "src/root.zig", "src/affected_tests_cli.zig", "src/zloop/root.zig" }) |entry| {
+        var graph: Graph = try .create(testing.allocator, testing.io, .cwd());
+        defer graph.destroy();
+        graph.is_threadsafe = true;
+        try graph.addTarget("target", entry);
+        try graph.addExternal("turret");
+        try graph.load();
+        const item = graph.makePlan(.{ .compiler = "" }, &cache, false).items[0];
+        try testing.expectEqual(.declaration, item.scope.granularity);
+        try testing.expect(item.scope.decl_count > 100 and item.scope.decl_count <= item.scope.decl_total);
+        graph.markReached(.{ .target = "target" });
+        var count: usize = 0;
+        for (graph.closure.?.files, 0..) |reached, file| {
+            if (!reached.by_import and !reached.whole) continue;
+            try testing.expect(graph.seen[file]);
+            count += 1;
+        }
+        var file_count: usize = 0;
+        for (graph.nodes[0..graph.node_count], graph.seen[0..graph.node_count]) |*node, is_seen| {
+            file_count += @intFromBool(is_seen and node.kind != .unresolved and node.kind != .untracked);
+        }
+        // `.zon` files count without being in the closure.
+        try testing.expect(count <= item.file_count and item.file_count <= file_count);
+    }
+}
+
+test "the compiler agrees with what is left out" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const project: Coupled = try .build(arena.allocator());
+    var repo: affected_tests.TestRepo = try .init(&.{});
+    defer repo.deinit();
+    try project.write(&repo);
+    var graph = try Coupled.makeGraph(&repo, .declaration);
+    defer graph.destroy();
+    var cache: Cache = try .init(testing.allocator);
+    defer cache.deinit();
+    // The last plan of the graph is that of the last target.
+    _ = graph.makePlan(affected_tests.test_salt, &cache, false);
+    var count: usize = 0;
+    for (project.files.items) |file| {
+        const source = try arena.allocator().dupeSentinel(u8, file.text, 0);
+        const poisoned = try decl_reach_oracle.poison(arena.allocator(), &graph.closure.?, graph.index.get(file.path).?, source);
+        try repo.write(file.path, poisoned.text);
+        count += poisoned.count;
+    }
+    try testing.expect(count > 200);
+    const names = Coupled.module_names;
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(arena.allocator(), &.{ "zig", "test" });
+    // The module under test is `root`, whatever the others call it.
+    const root = names[names.len - 1];
+    try argv.appendSlice(arena.allocator(), &.{ "--dep", "hub", "-Mroot=" ++ root ++ "/root.zig" });
+    inline for (names[0 .. names.len - 1]) |name| {
+        try argv.appendSlice(arena.allocator(), &.{ "--dep", "hub", "-M" ++ name ++ "=" ++ name ++ "/root.zig" });
+    }
+    inline for (names[0 .. names.len - 1]) |name| try argv.appendSlice(arena.allocator(), &.{ "--dep", name });
+    try argv.appendSlice(arena.allocator(), &.{ "--dep", root ++ "=root", "-Mhub=hub/root.zig" });
+    const result = try std.process.run(arena.allocator(), testing.io, .{ .argv = argv.items, .cwd = .{ .dir = repo.tmp.dir } });
+    errdefer std.debug.print("{s}\n", .{result.stderr});
+    try testing.expect(result.term.success());
+    // Without a test that runs, there is nothing to agree on.
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "1 tests passed") != null);
 }
 
 /// Writes a script that stands in for a compiler and accepts every command.
@@ -1465,6 +1744,7 @@ const DepsRun = struct {
 
     fn init() !DepsRun {
         var self: DepsRun = .{ .t = .{
+            .granularity = "declaration",
             .tmp = testing.tmpDir(.{}),
             .out = .init(testing.allocator),
             .err = .init(testing.allocator),

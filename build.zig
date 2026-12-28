@@ -508,7 +508,9 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         // Only the build script knows where `turret` is.
         .exec = "{zig} build test-{name} -Doptimize={optimize}",
-        .externals = &.{"turret"},
+        .leaf_externals = &.{"turret"},
+        // Each step runs the tests of one module, whose root file is the entry.
+        .granularity = .declaration,
         .targets = &.{
             .{ .name = "root", .path = "src/root.zig" },
             .{ .name = "affected-tests-cli", .path = "src/affected_tests_cli.zig" },
