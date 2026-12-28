@@ -195,6 +195,9 @@ pub fn build(b: *std.Build) void {
         "--exempt", "src/non_zig/repo.zig",
         "--exempt", "src/repo_check/cli.zig",
         "--exempt", "src/repo_check/repo.zig",
+        "--exempt", "src/env/cli.zig",
+        "--exempt", "src/env/hydrate.zig",
+        "--exempt", "src/env/unpack.zig",
         "--exempt", "src/placement/cli.zig",
         "--exempt", "src/placement/repo.zig",
         "--exempt", "src/affected_tests_cli.zig",
@@ -334,6 +337,34 @@ pub fn build(b: *std.Build) void {
     repo_check_test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = repo_check.root_module })).step);
     repo_check_test_step.dependOn(&run_repo_check_e2e_tests.step);
     repo_check_test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = audit_tool.root_module })).step);
+
+    // Hashes and unpacks whole toolchains, so it is always optimized.
+    const env = b.addExecutable(.{
+        .name = "jig-env",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/env/cli.zig"),
+            .target = target,
+            .optimize = .safe,
+        }),
+    });
+    b.installArtifact(env);
+
+    // These run the built `jig-env` on a project with a local archive.
+    const env_paths = b.addOptions();
+    env_paths.addOptionPath("jig_env", env.getEmittedBin());
+    const env_e2e_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/env/e2e_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    env_e2e_tests.root_module.addOptions("paths", env_paths);
+    const run_env_e2e_tests = b.addRunArtifact(env_e2e_tests);
+    run_env_e2e_tests.setCwd(b.path("."));
+    const env_test_step = b.step("test-env", "Run only the tests of `jig-env`, without network");
+    env_test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = env.root_module })).step);
+    env_test_step.dependOn(&run_env_e2e_tests.step);
 
     // Runs on the build host, and hashes every source file, so it is always
     // optimized.
@@ -583,6 +614,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(codemode_test_step);
     test_step.dependOn(gate_test_step);
     test_step.dependOn(repo_check_test_step);
+    test_step.dependOn(env_test_step);
 
     // The example is a package of its own, as a project with a contract would be.
     const prove_placement = std.Build.Step.Run.create(b, "prove the example contract");
@@ -672,6 +704,7 @@ pub fn build(b: *std.Build) void {
     portable_test_step.dependOn(codemode_test_step);
     portable_test_step.dependOn(gate_test_step);
     portable_test_step.dependOn(repo_check_test_step);
+    portable_test_step.dependOn(env_test_step);
 
     // A package of its own, which uses jig the way a dependent project does.
     const consumer_smoke = std.Build.Step.Run.create(b, "build the example consumer");
