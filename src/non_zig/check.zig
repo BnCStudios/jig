@@ -30,6 +30,8 @@ pub const Category = enum {
     embedded_shim,
     /// Input or expected output of a test.
     fixture,
+    /// Native or platform SDK bindings, headers, or scripts required by an external platform.
+    sdk,
 };
 
 pub const Entry = struct {
@@ -330,6 +332,7 @@ test "entries are counted by category" {
         \\  legacy_remove: 3
         \\  embedded_shim: 0
         \\  fixture: 1
+        \\  sdk: 0
         \\
     , out.written());
 }
@@ -430,4 +433,17 @@ test "a problem names the file and what to do" {
         };
         try testing.expect(std.mem.find(u8, out.written(), about) != null);
     }
+}
+
+test "sdk entries are accepted and do not count as legacy_remove" {
+    const entries = [_]Entry{
+        .{ .path = "clients/js/index.js", .category = .sdk, .reason = "JS client SDK" },
+    };
+    const summary = try (Case{
+        .files = &.{"clients/js/index.js"},
+        .entries = &entries,
+        .options = .{ .max_legacy_remove = 0 },
+    }).run();
+    try testing.expectEqual(@as(usize, 0), summary.legacy_listed);
+    try testing.expectEqual(@as(usize, 1), summary.by_category.get(.sdk));
 }
