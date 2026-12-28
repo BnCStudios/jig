@@ -43,12 +43,14 @@ const RENAME_PAUSE_MS: i64 = 50;
 
 const is_windows = builtin.os.tag == .windows;
 pub const native_platform = @tagName(builtin.cpu.arch) ++ "-" ++ @tagName(builtin.os.tag);
+const launcher_extension = if (is_windows) ".exe" else "";
 
 pub const Receipt = struct {
     version: u32,
     name: []const u8,
     tool_version: []const u8,
     platform: []const u8,
+    /// See `displaySource`.
     source: []const u8,
     /// Of the archive.
     sha256: []const u8,
@@ -59,6 +61,8 @@ pub const Launcher = struct {
     name: []const u8,
     /// Absolute path of the program.
     target: []const u8,
+    /// Of the archive. The path has only the start of it.
+    artifact_sha256: []const u8,
     /// Of the launcher itself.
     sha256: []const u8,
 };
@@ -175,14 +179,15 @@ fn syncTool(ctx: *const Context, data: Io.Dir, root: []const u8, tool: *const To
 /// Makes `tree` in `staging` from the archive, once its hash is right.
 fn build(ctx: *const Context, staging: Io.Dir, tool: *const Tool, artifact: *const Artifact) !void {
     const io = ctx.io;
+    const source = try displaySource(ctx.arena, artifact);
     var scratch = try staging.openDir(io, "scratch", .{});
     defer scratch.close(io);
     var file = if (artifact.url) |url| file: {
         var file = try scratch.createFile(io, "download", .{ .read = true });
         errdefer file.close(io);
-        try ctx.say("{s} {s}: fetching {s}", .{ tool.name, tool.version, url });
+        try ctx.say("{s} {s}: fetching {s}", .{ tool.name, tool.version, source });
         fetch(ctx, url, file) catch |err| {
-            try ctx.say("{s} {s}: cannot fetch {s}: {t}", .{ tool.name, tool.version, url, err });
+            try ctx.say("{s} {s}: cannot fetch {s}: {t}", .{ tool.name, tool.version, source, err });
             return err;
         };
         break :file file;
@@ -203,7 +208,7 @@ fn build(ctx: *const Context, staging: Io.Dir, tool: *const Tool, artifact: *con
     var files = try staging.openDir(io, "tree/files", .{});
     defer files.close(io);
     const entries = unpacking.unpack(ctx.gpa, io, ctx.arena, file, artifact.format, artifact.bin[0], files, scratch) catch |err| {
-        try ctx.say("{s} {s}: cannot unpack {s}: {t}", .{ tool.name, tool.version, artifact.source(), err });
+        try ctx.say("{s} {s}: cannot unpack {s}: {t}", .{ tool.name, tool.version, source, err });
         return err;
     };
     for (artifact.bin) |bin| {
@@ -220,14 +225,27 @@ fn build(ctx: *const Context, staging: Io.Dir, tool: *const Tool, artifact: *con
         .name = tool.name,
         .tool_version = tool.version,
         .platform = artifact.platform,
-        .source = artifact.source(),
+        .source = source,
         .sha256 = artifact.sha256,
         .files = entries,
     });
 }
 
+/// Where an artifact comes from, for people to read.
+fn displaySource(arena: Allocator, artifact: *const Artifact) ![]const u8 {
+    return if (artifact.url) |url| sanitizeUrl(arena, url) else artifact.source();
+}
+
+/// `raw` without user, password, query and fragment, any of which can be a secret.
+fn sanitizeUrl(arena: Allocator, raw: []const u8) ![]const u8 {
+    const invalid = "<invalid-url>";
+    const uri = std.Uri.parse(raw) catch return invalid;
+    if (uri.host == null) return invalid;
+    return arena.print("{f}", .{uri.fmt(.{ .scheme = true, .authority = true, .path = true })});
+}
+
 /// Writes the body to `file` as the server sends it. An encoding is not undone, since
-/// the pinned hash is that of the file.
+/// the pinned hash is that of the file. `url` can have secrets, and is never logged.
 fn fetch(ctx: *const Context, url: []const u8, file: Io.File) !void {
     var client: std.http.Client = .{ .allocator = ctx.gpa, .io = ctx.io };
     defer client.deinit();
@@ -277,6 +295,14 @@ fn writeLaunchers(ctx: *const Context, manifest: *const Manifest, root: []const 
     // A batch file would break some arguments, and `CreateProcess` does not find it. So
     // on Windows each launcher is this program, which looks up its name, see `findTarget`.
     const program = if (is_windows) try Io.Dir.cwd().readFileAlloc(io, self_exe, arena, .limited(MAX_RECEIPT_BYTES)) else "";
+    // First, because a new launcher can differ from an old one only in case, and be the
+    // same file to the system.
+    for (try unexpectedFiles(ctx, project, try launcherNames(arena, manifest))) |file| {
+        project.deleteTree(io, try arena.print("{s}/{s}", .{ bin_dir, file })) catch |err| {
+            try ctx.say("cannot delete {s}/{s}: {t}", .{ bin_dir, file, err });
+            return err;
+        };
+    }
     var launchers: std.ArrayList(Launcher) = .empty;
     for (manifest.tools) |*tool| {
         const artifact = tool.artifactFor(native_platform).?;
@@ -286,26 +312,62 @@ fn writeLaunchers(ctx: *const Context, manifest: *const Manifest, root: []const 
             const content = if (is_windows) program else try makeScript(arena, target);
             const digest = hashBytes(content);
             const path = try launcherPath(arena, name);
-            const is_there = if (hashPath(io, project, path)) |old| std.mem.eql(u8, &old, &digest) else |_| false;
+            const is_same = if (hashPath(io, project, path)) |old| std.mem.eql(u8, &old, &digest) else |_| false;
+            const is_there = is_same and canExecute(io, project, path);
             // One that runs cannot be replaced on Windows, so it is only done if needed.
             if (!is_there) {
                 const new = state_dir ++ "/launcher.new";
                 try project.writeFile(io, .{ .sub_path = new, .data = content, .flags = .{ .permissions = .executable_file } });
                 try rename(ctx, project, new, path);
             }
-            try launchers.append(arena, .{ .name = name, .target = target, .sha256 = try arena.dupe(u8, &digest) });
+            try launchers.append(arena, .{
+                .name = name,
+                .target = target,
+                .artifact_sha256 = artifact.sha256,
+                .sha256 = try arena.dupe(u8, &digest),
+            });
         }
     }
-    const old: ?State = readState(ctx) catch null;
     const state: State = .{ .version = 1, .data_dir = root, .launchers = launchers.items };
     try writeJson(io, project, state_dir ++ "/env.json.new", state);
     try rename(ctx, project, state_dir ++ "/env.json.new", state_path);
+}
 
-    // Launchers of tools that the manifest no longer has.
-    if (old) |known| for (known.launchers) |launcher| {
-        if (state.find(launcher.name) != null or std.mem.findAny(u8, launcher.name, "/\\:") != null) continue;
-        project.deleteFile(io, try launcherPath(arena, launcher.name)) catch |err| if (err != error.FileNotFound) return err;
+/// The names of all launchers that `manifest` asks for.
+fn launcherNames(arena: Allocator, manifest: *const Manifest) ![]const []const u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    for (manifest.tools) |*tool| {
+        const artifact = tool.artifactFor(native_platform) orelse continue;
+        for (artifact.bin) |bin| try names.append(arena, manifests.launcherName(native_platform, bin));
+    }
+    return names.items;
+}
+
+/// What `bin_dir` has besides the launchers called `names`. Case counts on every system.
+fn unexpectedFiles(ctx: *const Context, project: Io.Dir, names: []const []const u8) ![]const []const u8 {
+    var files: std.ArrayList([]const u8) = .empty;
+    var dir = project.openDir(ctx.io, bin_dir, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return &.{},
+        else => return err,
     };
+    defer dir.close(ctx.io);
+    var iterator = dir.iterate();
+    while (try iterator.next(ctx.io)) |file| {
+        if (std.mem.cutSuffix(u8, file.name, launcher_extension)) |name| if (hasName(names, name)) continue;
+        try files.append(ctx.arena, try ctx.arena.dupe(u8, file.name));
+    }
+    return files.items;
+}
+
+fn hasName(names: []const []const u8, name: []const u8) bool {
+    for (names) |other| if (std.mem.eql(u8, other, name)) return true;
+    return false;
+}
+
+/// Always true on a system without such a permission.
+fn canExecute(io: Io, dir: Io.Dir, path: []const u8) bool {
+    if (Io.File.Permissions.has_executable_bit) dir.access(io, path, .{ .execute = true }) catch return false;
+    return true;
 }
 
 fn makeScript(arena: Allocator, target: []const u8) ![]const u8 {
@@ -352,6 +414,19 @@ pub fn check(ctx: *const Context, manifest: *const Manifest, depth: Depth) !Find
         const entry = try nativeJoin(ctx.arena, &.{ state.data_dir, try entryPath(ctx.arena, tool, artifact) });
         try checkEntry(ctx, entry, tool, artifact, &findings);
     }
+    const names = try launcherNames(ctx.arena, manifest);
+    for (state.launchers) |launcher| if (!hasName(names, launcher.name)) {
+        try findings.add("{s}: env.zon no longer has this launcher; run jig-env sync", .{try launcherPath(ctx.arena, launcher.name)});
+    };
+    const files = unexpectedFiles(ctx, project, names) catch |err| {
+        try findings.add("{s} cannot be read: {t}", .{ bin_dir, err });
+        return findings;
+    };
+    for (files) |file| {
+        // Those of `state` have a finding already.
+        if (std.mem.cutSuffix(u8, file, launcher_extension)) |name| if (state.find(name) != null) continue;
+        try findings.add("{s}/{s}: not a launcher of env.zon; run jig-env sync", .{ bin_dir, file });
+    }
     return findings;
 }
 
@@ -377,8 +452,10 @@ fn checkLauncher(
         const digest = hashPath(io, project, path) catch |err| return findings.add("{s}: cannot read the launcher: {t}", .{ path, err });
         if (!std.mem.eql(u8, &digest, launcher.sha256)) try findings.add("{s}: launcher was changed", .{path});
     }
+    if (!canExecute(io, project, path)) try findings.add("{s}: launcher cannot be executed; run jig-env sync", .{path});
     if (isCachePath(launcher.target)) try findings.add("{s} {s}: {s} is inside of .cache", .{ tool.name, tool.version, launcher.target });
-    if (!std.mem.eql(u8, launcher.target, try targetPath(ctx.arena, state.data_dir, tool, artifact, bin))) {
+    const is_target = std.mem.eql(u8, launcher.target, try targetPath(ctx.arena, state.data_dir, tool, artifact, bin));
+    if (!is_target or !std.mem.eql(u8, launcher.artifact_sha256, artifact.sha256)) {
         return findings.add("{s} {s}: {s} leads to {s}, which env.zon does not pin; run jig-env sync", .{ tool.name, tool.version, name, launcher.target });
     }
     const real = Io.Dir.cwd().realPathFileAlloc(io, launcher.target, ctx.arena) catch |err| {
@@ -387,9 +464,9 @@ fn checkLauncher(
     if (isCachePath(real) and !isCachePath(launcher.target)) {
         try findings.add("{s} {s}: {s} is a link into .cache", .{ tool.name, tool.version, launcher.target });
     }
-    if (Io.File.Permissions.has_executable_bit) Io.Dir.cwd().access(io, launcher.target, .{ .execute = true }) catch {
+    if (!canExecute(io, .cwd(), launcher.target)) {
         try findings.add("{s} {s}: {s} cannot be executed", .{ tool.name, tool.version, launcher.target });
-    };
+    }
 }
 
 /// Compares one tool of the store with its receipt, and that with the manifest. Files
@@ -418,6 +495,13 @@ fn checkEntry(ctx: *const Context, entry: []const u8, tool: *const Tool, artifac
     }
     var files = dir.openDir(io, "files", .{}) catch |err| return findings.add("{s}: cannot open its files: {t}", .{ label, err });
     defer files.close(io);
+    if (Io.File.Permissions.has_executable_bit) for (artifact.bin) |bin| {
+        files.access(io, bin, .{ .execute = true }) catch |err| switch (err) {
+            // Found below.
+            error.FileNotFound => {},
+            else => try findings.add("{s}: {s} cannot be executed: {t}", .{ label, bin, err }),
+        };
+    };
     const problems = try ctx.arena.alloc(?[]const u8, receipt.files.len);
     @memset(problems, null);
     var next: std.atomic.Value(usize) = .init(0);
@@ -535,7 +619,7 @@ fn nativeJoin(arena: Allocator, parts: []const []const u8) ![]const u8 {
 
 /// From the project.
 pub fn launcherPath(arena: Allocator, name: []const u8) ![]const u8 {
-    return arena.print("{s}/{s}{s}", .{ bin_dir, name, if (is_windows) ".exe" else "" });
+    return arena.print("{s}/{s}{s}", .{ bin_dir, name, launcher_extension });
 }
 
 const testing = std.testing;
@@ -550,6 +634,7 @@ const Fixture = struct {
     root: []const u8,
     tools: [1]Tool,
     artifacts: [1]Artifact,
+    manifest: Manifest,
 
     const program = "the program";
 
@@ -576,6 +661,7 @@ const Fixture = struct {
             .bin = &.{"tool"},
         }};
         self.tools = .{.{ .name = "tool", .version = "1.0", .platforms = &self.artifacts }};
+        self.manifest = .{ .version = 1, .tools = &self.tools };
         self.ctx = .{
             .gpa = testing.allocator,
             .io = io,
@@ -596,8 +682,7 @@ const Fixture = struct {
     fn sync(self: *Fixture, data: []const u8) !void {
         const arena = self.arena.allocator();
         self.log.clearRetainingCapacity();
-        const manifest: Manifest = .{ .version = 1, .tools = &self.tools };
-        return hydrate(&self.ctx, &manifest, try std.fs.path.join(arena, &.{ self.root, data }), try std.fs.path.join(arena, &.{ self.root, "jig-env" }));
+        return hydrate(&self.ctx, &self.manifest, try std.fs.path.join(arena, &.{ self.root, data }), try std.fs.path.join(arena, &.{ self.root, "jig-env" }));
     }
     const hydrate = @import("hydrate.zig").sync;
 
@@ -617,8 +702,7 @@ const Fixture = struct {
 
     /// Expects one finding for each of `texts`, which has it.
     fn expectFindings(self: *Fixture, depth: Depth, texts: []const []const u8) !void {
-        const manifest: Manifest = .{ .version = 1, .tools = &self.tools };
-        const findings = try check(&self.ctx, &manifest, depth);
+        const findings = try check(&self.ctx, &self.manifest, depth);
         errdefer for (findings.items.items) |finding| std.debug.print("finding: {s}\n", .{finding});
         try testing.expectEqual(texts.len, findings.items.items.len);
         for (texts, findings.items.items) |text, finding| try testing.expect(std.mem.find(u8, finding, text) != null);
@@ -723,12 +807,151 @@ test "launchers follow the manifest" {
     f.tools[0].version = "1.0";
     try f.expectFindings(.launchers, &.{"does not pin"});
     f.artifacts[0].bin = &.{"other"};
-    try f.expectFindings(.launchers, &.{"no launcher for other"});
+    try f.expectFindings(.launchers, &.{ "no launcher for other", "no longer has this launcher" });
     // Another program of the same archive, so the store is built again.
     f.tools[0].version = "3.0";
     try f.sync("data");
     try testing.expect(!f.exists(launcher));
     try f.expectFindings(.contents, &.{});
+}
+
+test "launchers that the manifest does not have are found and removed" {
+    const f: *Fixture = try .init();
+    defer f.deinit();
+    const io = testing.io;
+    try f.sync("data");
+    const launcher = try std.fs.path.join(f.arena.allocator(), &.{ "project", try launcherPath(f.arena.allocator(), "tool") });
+    f.manifest.tools = &.{};
+    for ([_]Depth{ .launchers, .contents }) |depth| try f.expectFindings(depth, &.{"no longer has this launcher"});
+    try f.sync("data");
+    try testing.expect(!f.exists(launcher));
+    for ([_]Depth{ .launchers, .contents }) |depth| try f.expectFindings(depth, &.{});
+
+    f.manifest.tools = &f.tools;
+    try f.sync("data");
+    const stray = "project/" ++ bin_dir ++ "/stray" ++ launcher_extension;
+    const strays = [_][]const u8{ stray, "project/" ++ bin_dir ++ "/tool.txt" };
+    for (strays) |path| {
+        try f.tmp.dir.writeFile(io, .{ .sub_path = path, .data = "" });
+        for ([_]Depth{ .launchers, .contents }) |depth| try f.expectFindings(depth, &.{"not a launcher of env.zon"});
+        try f.sync("data");
+        try testing.expect(!f.exists(path));
+        try testing.expect(f.exists(launcher));
+        for ([_]Depth{ .launchers, .contents }) |depth| try f.expectFindings(depth, &.{});
+    }
+    try f.tmp.dir.createDirPath(io, stray ++ "/inner");
+    try f.expectFindings(.launchers, &.{"not a launcher of env.zon"});
+    try f.sync("data");
+    try f.expectFindings(.contents, &.{});
+}
+
+test "a launcher can be renamed in case only" {
+    const f: *Fixture = try .init();
+    defer f.deinit();
+    f.artifacts[0].bin = &.{"Tool"};
+    try f.sync("data");
+    f.artifacts[0].bin = &.{"tool"};
+    try f.expectFindings(.launchers, &.{ "no launcher for tool", "no longer has this launcher" });
+    try f.sync("data");
+    try testing.expect(f.exists("project/" ++ bin_dir ++ "/tool" ++ launcher_extension));
+    // They compare the exact name with that in the directory.
+    for ([_]Depth{ .contents, .launchers }) |depth| try f.expectFindings(depth, &.{});
+}
+
+test "every digit of the SHA-256 is pinned" {
+    const f: *Fixture = try .init();
+    defer f.deinit();
+    try f.sync("data");
+    const sha256 = try f.arena.allocator().dupe(u8, f.artifacts[0].sha256);
+    sha256[PATH_DIGITS] = if (sha256[PATH_DIGITS] == '0') '1' else '0';
+    f.artifacts[0].sha256 = sha256;
+    try f.expectFindings(.launchers, &.{"does not pin"});
+    try f.expectFindings(.contents, &.{ "does not pin", "receipt has SHA-256" });
+}
+
+test "programs and launchers that cannot be executed are found and repaired" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const f: *Fixture = try .init();
+    defer f.deinit();
+    const io = testing.io;
+    try f.sync("data");
+    const launcher = "project/" ++ bin_dir ++ "/tool";
+    try f.tmp.dir.setFilePermissions(io, launcher, .fromMode(0o644), .{});
+    for ([_]Depth{ .launchers, .contents }) |depth| try f.expectFindings(depth, &.{"launcher cannot be executed"});
+    try f.sync("data");
+    for ([_]Depth{ .launchers, .contents }) |depth| try f.expectFindings(depth, &.{});
+
+    try f.tmp.dir.setFilePermissions(io, try f.entry("files/tool"), .fromMode(0o644), .{});
+    try f.expectFindings(.launchers, &.{"cannot be executed"});
+    // Of the launcher, and of the store.
+    try f.expectFindings(.contents, &.{ "cannot be executed", "cannot be executed" });
+    try f.sync("data");
+    try f.expectLog("replaced");
+    for ([_]Depth{ .launchers, .contents }) |depth| try f.expectFindings(depth, &.{});
+}
+
+test "a URL is shown without its secrets" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][2][]const u8{
+        .{ "https://user:secret@example.com/tool.zip?sig=xyz#frag", "https://example.com/tool.zip" },
+        .{ "http://token@example.com:8080/a/b%20c.zip#frag", "http://example.com:8080/a/b%20c.zip" },
+        .{ "https://example.com?sig=xyz", "https://example.com/" },
+        .{ "https://[::1]:80/a", "https://[::1]:80/a" },
+        .{ "https://user:sec/ret@example.com/a", "<invalid-url>" },
+        .{ "https://user:secret@", "<invalid-url>" },
+    }) |case| try testing.expectEqualStrings(case[1], try sanitizeUrl(arena, case[0]));
+    const local: Artifact = .{ .platform = native_platform, .path = "a?b#c@d", .sha256 = "", .format = .raw, .bin = &.{} };
+    try testing.expectEqualStrings("a?b#c@d", try displaySource(arena, &local));
+}
+
+/// Answers one request, which has to have the secret query.
+fn serveOnce(io: Io, server: *Io.net.Server, status: []const u8) !void {
+    const stream = try server.accept(io);
+    defer stream.close(io);
+    var in: [4096]u8 = undefined;
+    var reader = stream.reader(io, &in);
+    const request = try reader.interface.takeDelimiterInclusive('\n');
+    try testing.expect(std.mem.find(u8, request, "/tool?sig=hunter2 ") != null);
+    while (!std.mem.eql(u8, try reader.interface.takeDelimiterInclusive('\n'), "\r\n")) {}
+    var out: [4096]u8 = undefined;
+    var writer = stream.writer(io, &out);
+    try writer.interface.print("HTTP/1.1 {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ status, Fixture.program.len, Fixture.program });
+    try writer.interface.flush();
+}
+
+test "secrets of a URL are neither logged nor stored" {
+    const f: *Fixture = try .init();
+    defer f.deinit();
+    const io = testing.io;
+    const arena = f.arena.allocator();
+    const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try address.listen(io, .{});
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+    f.artifacts[0].path = null;
+    f.artifacts[0].url = try arena.print("http://user:hunter2@127.0.0.1:{d}/tool?sig=hunter2", .{port});
+    const shown = try arena.print("http://127.0.0.1:{d}/tool", .{port});
+    for ([_]struct { []const u8, manifests.Format, []const u8 }{
+        .{ "404 Not Found", .raw, "cannot fetch" },
+        .{ "200 OK", .zip, "cannot unpack" },
+        .{ "200 OK", .raw, "installed" },
+    }) |case| {
+        const status, const format, const text = case;
+        f.artifacts[0].format = format;
+        var served = try io.concurrent(serveOnce, .{ io, &server, status });
+        defer served.cancel(io) catch {};
+        const result = f.sync("data");
+        try f.expectLog(text);
+        try f.expectLog(shown);
+        try testing.expect(std.mem.find(u8, f.log.written(), "hunter2") == null);
+        try served.await(io);
+        if (std.mem.eql(u8, text, "installed")) try result else try testing.expect(std.meta.isError(result));
+    }
+    const receipt = try f.tmp.dir.readFileAlloc(io, try f.entry(receipt_name), arena, .limited(MAX_STATE_BYTES));
+    try testing.expect(std.mem.find(u8, receipt, shown) != null);
+    try testing.expect(std.mem.find(u8, receipt, "hunter2") == null);
 }
 
 test "a cache is no place for tools" {
