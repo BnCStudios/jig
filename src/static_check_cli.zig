@@ -146,7 +146,7 @@ pub fn main(init: std.process.Init) !u8 {
 }
 
 /// Checks a file, or every `.zig` file below a directory, in path order.
-fn checkRoot(
+pub fn checkRoot(
     gpa: Allocator,
     io: Io,
     raw_root: []const u8,
