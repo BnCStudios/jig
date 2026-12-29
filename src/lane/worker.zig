@@ -369,7 +369,8 @@ fn isHungUp(file: Io.File) bool {
     const POLL = std.posix.POLL;
     // For a socket, which `sshd` can use in place of a pipe.
     const RDHUP = if (builtin.os.tag == .linux) 0x2000 else 0;
-    var fds = [_]std.posix.pollfd{.{ .fd = file.handle, .events = RDHUP, .revents = 0 }};
+    // macOS/BSD poll needs POLL.IN to report POLL.HUP while unread bytes remain buffered.
+    var fds = [_]std.posix.pollfd{.{ .fd = file.handle, .events = POLL.IN | RDHUP, .revents = 0 }};
     _ = std.posix.poll(&fds, 0) catch return false;
     return fds[0].revents & (POLL.HUP | POLL.ERR | RDHUP) != 0;
 }
