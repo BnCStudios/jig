@@ -5,7 +5,7 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .turret = .{
-            .url = "git+https://github.com/William-BnCRocks/turret#36c699b9075c7742634ea0d6a33f279acf897fbb",
+            .url = "git+https://github.com/BnCStudios/turret#36c699b9075c7742634ea0d6a33f279acf897fbb",
             .hash = "turret-0.1.0-Y5RgE1HlCQAglueuLUVt-g5AFkWc8ClLYyWSGvtnCfUm",
             .lazy = true,
         },
