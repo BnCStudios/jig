@@ -85,6 +85,7 @@ _ = jig.addTestAffected(b, b.dependency("jig", .{}), .{
     .exec = "{zig} build test-{name}",
     .modules = &.{.{ .name = "framing", .path = "packages/wire/framing.zig" }},
     .leaf_externals = &.{"build_options"},
+    // Each command must test only the corresponding root module for .declaration.
     .granularity = .declaration,
 });
 ```
