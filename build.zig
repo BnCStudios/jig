@@ -219,10 +219,16 @@ pub fn build(b: *std.Build) void {
         "--exempt", "src/wrap/placement_check.zig",
         "--exempt", "src/wrap/run.zig",
         "--exempt", "src/wrap/signals.zig",
+        "--exempt", "src/lane/batch.zig",
         "--exempt", "src/lane/cli.zig",
+        "--exempt", "src/lane/driver.zig",
         "--exempt", "src/lane/git.zig",
         "--exempt", "src/lane/manage.zig",
+        "--exempt", "src/lane/mock.zig",
+        "--exempt", "src/lane/output.zig",
         "--exempt", "src/lane/place.zig",
+        "--exempt", "src/lane/process.zig",
+        "--exempt", "src/lane/receipt.zig",
         "--exempt", "src/lane/run.zig",
         "--exempt", "src/lane/shim.zig",
         "--exempt", "src/lane/stage.zig",
@@ -231,10 +237,15 @@ pub fn build(b: *std.Build) void {
         "--exempt", "src/govern/probe.zig",
         "--exempt", "src/govern/run.zig",
         "--exempt", "src/govern/store.zig",
+        "--exempt", "src/lane/target.zig",
+        "--exempt", "src/lane/terminal.zig",
+        "--exempt", "src/lane/worker.zig",
     });
-    // `jig wrap` takes the place of `zig`, so it has no options of its own.
+    // `jig wrap` takes the place of `zig`, so it has no options of its own. The file
+    // of targets belongs to a user, and has an option as well.
     run_static_check.addArgs(&.{
         "--allow-env", "JIG_REAL_ZIG",
+        "--allow-env", "JIG_TARGETS",
         "--allow-env", "JIG_WRAP_CHAIN",
         "--allow-env", "JIG_WRAP_CONFIG",
         "--allow-env", "JIG_WRAP_QUIET",

@@ -2,6 +2,9 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const contract_ns = @import("contract.zig");
+
+pub const Needs = contract_ns.Needs;
 
 pub const file_name = "jig.zon";
 
@@ -9,6 +12,7 @@ pub const file_name = "jig.zon";
 pub const MAX_ITEMS: usize = 256;
 /// Longest name of a lane, a profile or a shim.
 pub const MAX_NAME_BYTES: usize = 64;
+pub const MAX_TIMEOUT_S: u32 = 24 * 60 * 60;
 
 /// The contents of `jig.zon`.
 pub const File = struct { lane: Lanes = .{} };
@@ -62,6 +66,17 @@ pub const Profile = struct {
     before: []const Hook = &.{},
     /// Run in the workspace at the end, whatever happened before.
     after: []const Hook = &.{},
+    /// For the command alone, not for the hooks. Null sets no limit.
+    timeout_s: ?u32 = null,
+    /// Longest time without any output.
+    idle_timeout_s: ?u32 = null,
+    /// Labels that the target has to have, all of them.
+    runs_on: []const []const u8 = &.{},
+    /// What the target has to enforce. It says so before anything runs.
+    needs: Needs = .{},
+    /// Names files that outlive the lane, for a target that keeps them.
+    workspace_ref: ?[]const u8 = null,
+    cache_ref: ?[]const u8 = null,
 };
 
 pub const Variable = struct { name: []const u8, value: []const u8 };
@@ -105,7 +120,7 @@ pub fn validate(arena: Allocator, lanes: *const Lanes) Allocator.Error!?[]const 
 }
 
 fn validateProfile(arena: Allocator, profile: *const Profile) Allocator.Error!?[]const u8 {
-    for ([_]usize{ profile.files.len, profile.env.len, profile.unset.len, profile.shims.len, profile.before.len, profile.after.len }) |len| {
+    for ([_]usize{ profile.files.len, profile.env.len, profile.unset.len, profile.shims.len, profile.before.len, profile.after.len, profile.runs_on.len }) |len| {
         if (len > MAX_ITEMS) return "a list is too long";
     }
     for (profile.env) |variable| if (try variableProblem(arena, variable.name)) |problem| return problem;
@@ -132,7 +147,18 @@ fn validateProfile(arena: Allocator, profile: *const Profile) Allocator.Error!?[
     for ([_][]const Hook{ profile.before, profile.after }) |hooks| {
         for (hooks) |hook| if (!isArgv(hook.argv)) return "a hook names no program";
     }
-    return null;
+    for ([_]?u32{ profile.timeout_s, profile.idle_timeout_s }) |seconds| if (seconds != null and !isTimeout(seconds.?)) {
+        return try arena.print("a timeout is not between 1 and {d} seconds", .{MAX_TIMEOUT_S});
+    };
+    for (profile.runs_on) |label| if (!isName(label)) return try arena.print("'{s}' cannot be a label", .{label});
+    for ([_]?[]const u8{ profile.workspace_ref, profile.cache_ref }) |ref| if (ref != null and !contract_ns.isRef(ref.?)) return bad_ref;
+    return profile.needs.validate(arena);
+}
+
+pub const bad_ref = "a workspace or cache reference is empty, too long, or has a space";
+
+pub fn isTimeout(seconds: u32) bool {
+    return seconds > 0 and seconds <= MAX_TIMEOUT_S;
 }
 
 fn variableProblem(arena: Allocator, name: []const u8) Allocator.Error!?[]const u8 {
@@ -143,7 +169,7 @@ fn variableProblem(arena: Allocator, name: []const u8) Allocator.Error!?[]const 
     return null;
 }
 
-fn isArgv(argv: []const []const u8) bool {
+pub fn isArgv(argv: []const []const u8) bool {
     if (argv.len == 0 or argv[0].len == 0) return false;
     return for (argv) |arg| {
         if (std.mem.findScalar(u8, arg, 0) != null) break false;
@@ -204,6 +230,9 @@ test "a config with everything in it is accepted" {
         \\                },
         \\                .before = .{.{ .argv = .{ "zig", "build", "--fetch" } }},
         \\                .after = .{.{ .argv = .{ "git", "status" } }},
+        \\                .runs_on = .{ "linux", "gpu" },
+        \\                .needs = .{ .guarantees = .{"isolated"}, .resources = .{ .memory_mib = 512 }, .egress = .{} },
+        \\                .workspace_ref = "ws-1",
         \\            },
         \\            .{ .name = "blind", .mode = .staged_files, .neutral_names = true, .shuffle_pairs = true },
         \\        },
@@ -214,6 +243,27 @@ test "a config with everything in it is accepted" {
     const file = try std.zon.parse.fromSlice(File, .{ .gpa = testing.allocator, .arena = arena_state.allocator(), .source = source, .diagnostics = &diagnostics });
     try testing.expectEqual(null, try validate(arena_state.allocator(), &file.lane));
     try testing.expectEqualStrings("cc", file.lane.profiles[0].shims[2].action.exec.argv[1]);
+    // An empty list denies all, and one that is not there asks for nothing.
+    try testing.expectEqual(0, file.lane.profiles[0].needs.egress.?.len);
+    try testing.expectEqual(null, file.lane.profiles[1].needs.egress);
+}
+
+test "a target, a host or a runtime has no place in the config" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    for ([_][:0]const u8{
+        ".{ .lane = .{ .targets = .{} } }",
+        ".{ .lane = .{ .profiles = .{.{ .name = \"a\", .target = \"x\" }} } }",
+        ".{ .lane = .{ .profiles = .{.{ .name = \"a\", .runtime = .vm }} } }",
+    }) |source| {
+        var diagnostics: std.zon.parse.Diagnostics = undefined;
+        try testing.expectError(error.ParseZon, std.zon.parse.fromSlice(File, .{
+            .gpa = testing.allocator,
+            .arena = arena_state.allocator(),
+            .source = source,
+            .diagnostics = &diagnostics,
+        }));
+    }
 }
 
 test "a hook cannot be a line for a shell" {
@@ -252,6 +302,10 @@ test "what cannot work is refused" {
         .{ .name = "a", .shims = &.{ .{ .name = "zig", .action = .wrap_zig }, .{ .name = "ZIG", .action = .{ .deny = .{ .message = "x" } } } } },
         .{ .name = "a", .before = &.{.{ .argv = &.{} }} },
         .{ .name = "a", .after = &.{.{ .argv = &.{""} }} },
+        .{ .name = "a", .timeout_s = 0 },
+        .{ .name = "a", .runs_on = &.{"a b"} },
+        .{ .name = "a", .workspace_ref = "" },
+        .{ .name = "a", .needs = .{ .egress = &.{"example.invalid"} } },
     }) |profile| try testing.expect(try problemOf(arena, profile) != null);
     try testing.expect(try validate(arena, &.{ .profiles = &.{ .{ .name = "a" }, .{ .name = "a" } } }) != null);
     try testing.expect(try validate(arena, &.{ .default = "b", .profiles = &.{.{ .name = "a" }} }) != null);

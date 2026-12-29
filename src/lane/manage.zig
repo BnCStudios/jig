@@ -17,8 +17,32 @@ pub const MAX_LANES: usize = 10_000;
 /// between.
 pub fn list(owner: *const place.Place, out: *Io.Writer) !void {
     const io = owner.io;
+    for (try namesOf(owner)) |name| {
+        const layout: place.Layout = try .of(owner.arena, owner.root, name);
+        // Other things in the directory are none of our business.
+        const receipt = read(owner, &layout) catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            else => continue,
+        };
+        try out.print("{s}\t", .{name});
+        if (try isRunning(io, &layout)) {
+            try out.writeAll("running");
+        } else if (receipt.state == .running) {
+            try out.writeAll("interrupted");
+        } else if (receipt.exit_code) |code| {
+            try out.print("exit {d}", .{code});
+        } else if (receipt.command.signal) |signal| {
+            try out.print("signal {s}", .{signal});
+        } else try out.print("{s}", .{if (receipt.outcome) |outcome| @tagName(outcome) else "signal unknown"});
+        try out.print("\t{t}\t{s}\t{s}\n", .{ receipt.mode, receipt.profile, receipt.workspace });
+    }
+}
+
+/// What can be a lane, in the order of the names.
+fn namesOf(owner: *const place.Place) ![]const []const u8 {
+    const io = owner.io;
     var root = Io.Dir.cwd().openDir(io, owner.root, .{ .iterate = true }) catch |err| switch (err) {
-        error.FileNotFound => return,
+        error.FileNotFound => return &.{},
         else => return owner.fail("cannot read {s}: {t}", .{ owner.root, err }),
     };
     defer root.close(io);
@@ -34,22 +58,33 @@ pub fn list(owner: *const place.Place, out: *Io.Writer) !void {
             return std.mem.lessThan(u8, a, b);
         }
     }.lessThan);
-    for (names.items) |name| {
+    return names.items;
+}
+
+/// Writes down in the receipt of a run what its driver moved afterwards. There may be
+/// no such receipt here, because a run can be reaped from anywhere.
+pub fn amend(owner: *const place.Place, run_id: []const u8, moved: *const receipt_ns.Moved) !void {
+    if (run_id.len == 0) return;
+    for (try namesOf(owner)) |name| {
         const layout: place.Layout = try .of(owner.arena, owner.root, name);
-        // Other things in the directory are none of our business.
-        const receipt = read(owner, &layout) catch |err| switch (err) {
+        const lock = Io.Dir.cwd().openFile(owner.io, layout.lock, .{ .mode = .read_write }) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        defer lock.close(owner.io);
+        // Hold the lock across read, run_id check, and write so a concurrent
+        // removal/recreation cannot race and be overwritten.
+        const locked = try lock.tryLock(owner.io, .exclusive);
+        defer if (locked) lock.unlock(owner.io);
+        var receipt = read(owner, &layout) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
             else => continue,
         };
-        try out.print("{s}\t", .{name});
-        if (try isRunning(io, &layout)) {
-            try out.writeAll("running");
-        } else if (receipt.state == .running) {
-            try out.writeAll("interrupted");
-        } else if (receipt.exit_code) |code| {
-            try out.print("exit {d}", .{code});
-        } else try out.print("signal {s}", .{receipt.command.signal orelse "unknown"});
-        try out.print("\t{t}\t{s}\t{s}\n", .{ receipt.mode, receipt.profile, receipt.workspace });
+        if (!std.mem.eql(u8, receipt.run_id, run_id)) continue;
+        // A lane that still runs writes its own.
+        if (!locked) return owner.fail("{s} is still running, so its receipt was not changed", .{name});
+        moved.applyTo(&receipt);
+        return receipt.save(owner.gpa, owner.io, layout.receipt);
     }
 }
 
@@ -71,7 +106,8 @@ pub fn remove(owner: *const place.Place, name: []const u8, force: bool, out: *Io
         .staged_files => if (!force and try hasOwnFiles(owner, &layout)) {
             return owner.fail("{s} has files that were not staged, or were changed since; copy them from {s}, or use --force", .{ name, layout.work });
         },
-        .git_worktree => try removeWorktree(owner, &layout, &receipt, force, out),
+        // One that was refused never got a worktree.
+        .git_worktree => if (receipt.git != null or receipt.outcome != .refused) try removeWorktree(owner, &layout, &receipt, force, out),
     }
     const cwd = Io.Dir.cwd();
     cwd.deleteFile(io, layout.key) catch |err| if (err != error.FileNotFound) return owner.fail("cannot remove {s}: {t}", .{ layout.key, err });

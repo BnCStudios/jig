@@ -7,17 +7,24 @@ const Io = std.Io;
 const Environ = std.process.Environ;
 const path = std.fs.path;
 const config = @import("config.zig");
+const contract = @import("contract.zig");
+const driver = @import("driver.zig");
 const git = @import("git.zig");
+const manage = @import("manage.zig");
+const output = @import("output.zig");
 const place = @import("place.zig");
+const process = @import("process.zig");
+const proto = @import("proto.zig");
 const receipt_ns = @import("receipt.zig");
 const shim = @import("shim.zig");
 const signals = @import("../wrap/signals.zig");
 const stage = @import("stage.zig");
+const target_ns = @import("target.zig");
+const Terminal = @import("terminal.zig").Terminal;
 const Receipt = receipt_ns.Receipt;
 const Relay = @import("../wrap/run.zig").Relay;
 
-/// The lane could not be made, or a hook failed. Never the word of the command.
-pub const EXIT_LANE: u8 = 125;
+const EXIT_LANE = receipt_ns.EXIT_LANE;
 /// Longest part of a made-up name that comes from the profile.
 const MAX_PREFIX_BYTES: usize = 40;
 
@@ -30,23 +37,178 @@ pub const Request = struct {
     in_place: ?[]const u8 = null,
     files: []const []const u8 = &.{},
     pairs: []const [2][]const u8 = &.{},
+    selector: target_ns.Selector = .{},
+    // Null leaves each of these to the profile too.
+    limits: process.Limits = .{},
+    workspace_ref: ?[]const u8 = null,
+    cache_ref: ?[]const u8 = null,
+    max_stage_bytes: u64 = proto.DEFAULT_STAGE_BYTES,
+    /// Output goes to files in the lane, and not to the streams of this process.
+    logs_only: bool = false,
     command: []const []const u8,
 };
+
+/// Where the lane runs, and what it asks for there.
+const Plan = struct {
+    /// Null when no target has the labels.
+    target: ?target_ns.Target,
+    needs: []const []const u8,
+    /// Why nothing may start, although nothing is wrong with the config.
+    refusal: ?[]const u8,
+
+    fn of(owner: *const place.Place, selector: *const target_ns.Selector, profile: *const config.Profile) !Plan {
+        const arena = owner.arena;
+        const targets = try selector.load(owner);
+        const name = selector.wanted(targets);
+        const needs = try profile.needs.flatten(arena);
+        switch (target_ns.choose(targets, name, profile.runs_on)) {
+            .unknown => return owner.fail("there is no target {s}", .{name.?}),
+            .unmatched => return .{ .target = null, .needs = needs, .refusal = "no target has all of the labels in .runs_on" },
+            .unlabeled => |found| return .{
+                .target = found.target.*,
+                .needs = needs,
+                .refusal = try arena.print("target {s} does not have the label {s}", .{ found.target.name, found.label }),
+            },
+            .target => |target| return .{
+                .target = target.*,
+                .needs = needs,
+                // A plain process of this user holds nothing at all.
+                .refusal = if (target.kind == .local and needs.len > 0)
+                    try arena.print("this machine does not enforce {s}", .{try std.mem.join(arena, ", ", needs)})
+                else
+                    null,
+            },
+        }
+    }
+
+    fn isLocal(self: *const Plan) bool {
+        return self.target == null or self.target.?.kind == .local;
+    }
+};
+
+/// What makes a workspace on this machine and does not travel. Leaving it out
+/// without a word would run something else than the profile says.
+fn localOnly(mode: ?config.Mode, profile: *const config.Profile) ?[]const u8 {
+    if (mode) |wanted| if (wanted != .staged_files) return "a worktree or a directory";
+    if (profile.unset.len > 0) return ".unset";
+    if (profile.shims.len > 0) return ".shims";
+    return null;
+}
+
+/// JSON has no other text.
+fn isText(command: []const []const u8, profile: *const config.Profile) bool {
+    for (command) |arg| if (!std.unicode.utf8ValidateSlice(arg)) return false;
+    for (profile.env) |variable| if (!std.unicode.utf8ValidateSlice(variable.name) or !std.unicode.utf8ValidateSlice(variable.value)) return false;
+    for ([_][]const config.Hook{ profile.before, profile.after }) |hooks| for (hooks) |hook| {
+        for (hook.argv) |arg| if (!std.unicode.utf8ValidateSlice(arg)) return false;
+    };
+    return true;
+}
+
+fn select(owner: *const place.Place, name: ?[]const u8) place.Reported!config.Profile {
+    return owner.lanes.select(name) catch owner.fail("there is no profile {s} in {s}", .{ name orelse "", config.file_name });
+}
+
+/// Asks whether the target would take a lane of this profile now. Allocates
+/// nothing, and a run asks again.
+pub fn check(owner: *const place.Place, request: *const Request, out: *Io.Writer) !u8 {
+    const profile = try select(owner, request.profile);
+    const plan: Plan = try .of(owner, &request.selector, &profile);
+    const problem = plan.refusal orelse problem: {
+        const target = &plan.target.?;
+        if (target.kind == .local) break :problem null;
+        const program = try programOf(owner, target);
+        const answer = try driver.ask(&program, .{ .check = .{
+            .run_id = try newId(owner),
+            .needs = plan.needs,
+            .runs_on = profile.runs_on,
+            .workspace_ref = target.workspace_ref orelse request.workspace_ref orelse profile.workspace_ref,
+            .cache_ref = target.cache_ref orelse request.cache_ref orelse profile.cache_ref,
+        } });
+        switch (answer) {
+            .problem => |text| break :problem text,
+            .reply => |reply| switch (reply) {
+                .accepted => |message| {
+                    const unmet = try contract.unmet(owner.arena, plan.needs, message.enforced);
+                    break :problem if (unmet.len > 0) try driver.refusal(owner.arena, &.{ .unmet = unmet }) else null;
+                },
+                .refused => |message| break :problem try driver.refusal(owner.arena, &message),
+                else => break :problem "the driver gave another answer than was asked for",
+            },
+        }
+    };
+    const name = if (plan.target) |target| target.name else "-";
+    if (problem) |text| {
+        try out.print("{s}\trefused\t{s}\n", .{ name, text });
+        return EXIT_LANE;
+    }
+    try out.print("{s}\taccepted\n", .{name});
+    return 0;
+}
+
+/// Has a driver give back what is left of a run. It can be asked any number of times.
+pub fn reap(owner: *const place.Place, selector: *const target_ns.Selector, run_id: []const u8, lease_id: ?[]const u8, out: *Io.Writer) !u8 {
+    const plan: Plan = try .of(owner, selector, &.{ .name = "default" });
+    const target = &plan.target.?;
+    if (target.kind == .local) return owner.fail("a run on this machine leaves nothing to reap; use jig lane remove", .{});
+    const program = try programOf(owner, target);
+    switch (try driver.ask(&program, .{ .reap = .{ .run_id = run_id, .lease_id = lease_id } })) {
+        .problem => |text| return owner.fail("{s}", .{text}),
+        .reply => |reply| switch (reply) {
+            .done => |*done| {
+                try out.print("{s}\treaped\n", .{run_id});
+                try passOn(owner, run_id, done, out);
+            },
+            .reaped => |message| try out.print("{s}\t{s}\n", .{ run_id, if (message.found) "reaped" else "not found" }),
+            .refused => |message| return owner.fail("{s}", .{try driver.refusal(owner.arena, &message)}),
+            else => return owner.fail("the driver gave another answer than was asked for", .{}),
+        },
+    }
+    return 0;
+}
+
+/// What the driver replaced while it cleaned up goes to the receipt if the lane is
+/// one of this project, and to the caller. Both are attempted even if stdout fails.
+fn passOn(owner: *const place.Place, run_id: []const u8, done: *const proto.Reply.Done, out: *Io.Writer) !void {
+    const moved: receipt_ns.Moved = .of(done);
+    if (moved.isEmpty()) return;
+    const amend_res = manage.amend(owner, run_id, &moved);
+    // JSON, because a driver can put anything into a name.
+    const write_res: anyerror!void = blk: {
+        std.json.Stringify.value(moved, .{ .emit_null_optional_fields = false }, out) catch |err| break :blk err;
+        out.writeByte('\n') catch |err| break :blk err;
+    };
+    try amend_res;
+    try write_res;
+}
+
+fn programOf(owner: *const place.Place, target: *const target_ns.Target) !driver.Program {
+    return .{ .io = owner.io, .gpa = owner.gpa, .arena = owner.arena, .argv = (try target.argvOf(owner.arena)).?, .environ = owner.environ };
+}
+
+fn newId(owner: *const place.Place) ![]const u8 {
+    var bytes: [8]u8 = undefined;
+    try owner.io.randomSecure(&bytes);
+    return owner.arena.print("{x}", .{&bytes});
+}
 
 /// Returns the exit code of the command, or ends this process by the signal that
 /// ended the command.
 pub fn run(owner: *const place.Place, request: *const Request) !u8 {
     const arena = owner.arena;
-    const profile = owner.lanes.select(request.profile) catch
-        return owner.fail("there is no profile {s} in {s}", .{ request.profile orelse "", config.file_name });
-    const mode = profile.mode orelse request.mode orelse .git_worktree;
+    const profile = try select(owner, request.profile);
+    for ([_]?[]const u8{ request.workspace_ref, request.cache_ref }) |ref| if (ref != null and !contract.isRef(ref.?)) return owner.fail("{s}", .{config.bad_ref});
+    const plan: Plan = try .of(owner, &request.selector, &profile);
+    if (!plan.isLocal()) {
+        if (localOnly(profile.mode orelse request.mode, &profile)) |what| return owner.fail("{s} only works on this machine, and the lane would run on {s}", .{ what, plan.target.?.name });
+        if (!isText(request.command, &profile)) return owner.fail("the command, a hook or a variable is no UTF-8", .{});
+    }
+    const mode: config.Mode = profile.mode orelse request.mode orelse if (plan.isLocal()) .git_worktree else .in_place;
     if (request.mode) |wanted| if (wanted != mode) {
         return owner.fail("the profile {s} is .{t}, and the options are for .{t}", .{ profile.name, mode, wanted });
     };
 
-    var id_bytes: [8]u8 = undefined;
-    try owner.io.randomSecure(&id_bytes);
-    const id = try arena.print("{x}", .{&id_bytes});
+    const id = try newId(owner);
     const name = request.name orelse
         try arena.print("{s}-{s}", .{ profile.name[0..@min(profile.name.len, MAX_PREFIX_BYTES)], id[0..8] });
     if (!config.isName(name)) return owner.fail("'{s}' cannot be the name of a lane", .{name});
@@ -55,6 +217,7 @@ pub fn run(owner: *const place.Place, request: *const Request) !u8 {
         .owner = owner,
         .request = request,
         .profile = &profile,
+        .plan = &plan,
         .layout = try .of(arena, owner.root, name),
         .environ = try owner.environ.clone(arena),
         .receipt = .{
@@ -68,6 +231,23 @@ pub fn run(owner: *const place.Place, request: *const Request) !u8 {
     };
     lane.receipt.workspace = lane.layout.work;
     lane.receipt.temp = lane.layout.temp;
+    lane.receipt.run_id = id;
+    lane.receipt.needs = plan.needs;
+    lane.receipt.runs_on = profile.runs_on;
+    lane.receipt.workspace_ref = request.workspace_ref orelse profile.workspace_ref;
+    lane.receipt.cache_ref = request.cache_ref orelse profile.cache_ref;
+    if (plan.target) |*target| {
+        lane.receipt.target = target.name;
+        if (target.workspace_ref) |ref| lane.receipt.workspace_ref = ref;
+        if (target.cache_ref) |ref| lane.receipt.cache_ref = ref;
+    }
+    if (plan.refusal) |reason| {
+        try lane.checkDir();
+        const lock = try lane.create();
+        defer lock.close(owner.io);
+        lane.receipt.finish(.refused, reason);
+        return lane.conclude();
+    }
     const source = try lane.check();
     const lock = try lane.create();
     var is_ready = false;
@@ -76,10 +256,9 @@ pub fn run(owner: *const place.Place, request: *const Request) !u8 {
     defer if (!is_ready) lane.discard();
     defer lock.close(owner.io);
     try lane.fill(&source);
-    try lane.setEnviron();
-    try lane.save();
+    if (plan.isLocal()) try lane.setEnviron();
     is_ready = true;
-    return lane.finish();
+    return if (plan.isLocal()) lane.finish() else lane.runElsewhere();
 }
 
 /// What goes into the workspace.
@@ -93,25 +272,32 @@ const Source = union(config.Mode) {
 const Outcome = union(enum) {
     code: u8,
     signal: std.posix.SIG,
+    stopped: process.Ending,
 };
 
 const Lane = struct {
     owner: *const place.Place,
     request: *const Request,
     profile: *const config.Profile,
+    plan: *const Plan,
     layout: place.Layout,
     /// For everything that runs in the lane.
     environ: Environ.Map,
     receipt: Receipt,
+    /// With their digests, once they are copied.
+    staged: []const stage.Item = &.{},
+    tee: output.Tee = undefined,
     /// Whether the branch in `receipt` was made for this lane.
     owns_branch: bool = false,
+    /// Whether a key such as Ctrl-C ended the command, which had the terminal.
+    is_interrupted: bool = false,
 
     fn assertInvariants(self: *const Lane) void {
         std.debug.assert(config.isName(self.layout.name));
     }
 
-    /// Finds out whether the lane can be made, and changes nothing.
-    fn check(self: *Lane) !Source {
+    /// Whether the directory for the lane is free, and in no repository.
+    fn checkDir(self: *const Lane) !void {
         const owner = self.owner;
         const arena = owner.arena;
         if (try place.exists(owner.io, self.layout.dir)) return self.failTaken();
@@ -122,6 +308,13 @@ const Lane = struct {
         if (owner.repo) |*repo| {
             for ([_][]const u8{ repo.top, repo.main() }) |top| try self.keepOut(top);
         }
+    }
+
+    /// Finds out whether the lane can be made, and changes nothing.
+    fn check(self: *Lane) !Source {
+        const owner = self.owner;
+        const arena = owner.arena;
+        try self.checkDir();
         switch (self.receipt.mode) {
             .git_worktree => {
                 const repo = owner.repo orelse return owner.fail("{s} is in no git repository, which a worktree needs", .{owner.cwd});
@@ -139,6 +332,12 @@ const Lane = struct {
                 return .{ .git_worktree = commit };
             },
             .in_place => {
+                if (!self.plan.isLocal()) {
+                    // The driver has a place of its own.
+                    self.receipt.workspace = "";
+                    self.receipt.temp = "";
+                    return .in_place;
+                }
                 const given = self.request.in_place orelse ".";
                 const dir = Io.Dir.cwd().realPathFileAlloc(owner.io, given, arena) catch |err| return owner.fail("cannot use {s}: {t}", .{ given, err });
                 if ((try Io.Dir.cwd().statFile(owner.io, dir, .{})).kind != .directory) return owner.fail("{s} is not a directory", .{given});
@@ -285,6 +484,7 @@ const Lane = struct {
                 };
                 try stage.hideTimes(owner.arena, io, work);
                 try self.saveKey(staged);
+                self.staged = staged;
             },
         }
         try shim.install(owner, &self.layout, self.profile.shims);
@@ -331,12 +531,115 @@ const Lane = struct {
     fn save(self: *const Lane) !void {
         defer self.assertInvariants();
         const owner = self.owner;
-        var out: Io.Writer.Allocating = .init(owner.arena);
-        try self.receipt.write(&out.writer);
-        var file = try Io.Dir.cwd().createFileAtomic(owner.io, self.layout.receipt, .{ .replace = true });
-        defer file.deinit(owner.io);
-        try file.file.writeStreamingAll(owner.io, out.written());
-        try file.replace(owner.io);
+        try self.receipt.save(owner.gpa, owner.io, self.layout.receipt);
+    }
+
+    /// Saves a finished receipt, and says where it is.
+    fn conclude(self: *const Lane) !u8 {
+        const log = self.owner.log;
+        const receipt = &self.receipt;
+        try self.save();
+        if (receipt.reason) |reason| try log.print("jig lane: {t}: {s}\n", .{ receipt.outcome.?, reason });
+        try log.print("jig lane: receipt {s}\n", .{self.layout.receipt});
+        return receipt.exitCode();
+    }
+
+    /// Prepares the files in the lane that get the output of the command.
+    fn openLogs(self: *Lane) !void {
+        const io = self.owner.io;
+        const arena = self.owner.arena;
+        self.receipt.stdout_log = try path.join(arena, &.{ self.layout.dir, "stdout.log" });
+        self.receipt.stderr_log = try path.join(arena, &.{ self.layout.dir, "stderr.log" });
+        for (&self.tee.logs, [_][]const u8{ self.receipt.stdout_log.?, self.receipt.stderr_log.? }) |*log, file| {
+            log.* = try Io.Dir.cwd().createFile(io, file, .{});
+        }
+    }
+
+    fn closeLogs(self: *Lane) void {
+        for (self.tee.logs) |log| if (log) |file| file.close(self.owner.io);
+    }
+
+    /// Runs the command through a driver. The receipt, the output and the staged
+    /// files are kept here.
+    fn runElsewhere(self: *Lane) !u8 {
+        const owner = self.owner;
+        const io = owner.io;
+        const arena = owner.arena;
+        const target = &self.plan.target.?;
+        const profile = self.profile;
+        try owner.log.print("jig lane: {s} on {s}\n", .{ self.layout.name, target.name });
+        const files = try self.stagedForDriver() orelse {
+            self.receipt.finish(.refused, try arena.print("the staged files have more than {d} bytes; see --max-stage-bytes", .{self.request.max_stage_bytes}));
+            return self.conclude();
+        };
+        var env: proto.Env = .{};
+        const names = try arena.alloc([]const u8, profile.env.len);
+        for (profile.env, names) |variable, *name| {
+            try env.map.put(arena, variable.name, variable.value);
+            name.* = variable.name;
+        }
+        self.receipt.env = .{ .set = names };
+
+        self.tee = .{ .activity = .init(io), .echoes = @splat(!self.request.logs_only) };
+        defer self.closeLogs();
+        try self.openLogs();
+        const limits = self.limitsOf();
+        const program = try programOf(owner, target);
+        var lane: driver.Lane = .{
+            .program = &program,
+            .request = .{
+                .run_id = self.receipt.run_id,
+                .argv = self.request.command,
+                .env = env,
+                .before = profile.before,
+                .after = profile.after,
+                .needs = self.plan.needs,
+                .runs_on = profile.runs_on,
+                .stage = files,
+                .workspace_ref = self.receipt.workspace_ref,
+                .cache_ref = self.receipt.cache_ref,
+                .deadline_s = limits.timeout_s,
+            },
+            .stage_dir = self.layout.work,
+            .limits = limits,
+            .sink = self.tee.sink(),
+            .receipt = &self.receipt,
+            .receipt_file = self.layout.receipt,
+        };
+        const began = Io.Clock.awake.now(io);
+        try lane.run();
+        self.receipt.duration_ms = since(io, began);
+        self.receipt.command.exit_code = if (self.receipt.exit_code) |code| std.math.cast(u8, code) else null;
+        return self.conclude();
+    }
+
+    fn limitsOf(self: *const Lane) process.Limits {
+        return .{
+            .timeout_s = self.request.limits.timeout_s orelse self.profile.timeout_s,
+            .idle_timeout_s = self.request.limits.idle_timeout_s orelse self.profile.idle_timeout_s,
+        };
+    }
+
+    /// Null when they are too large together.
+    fn stagedForDriver(self: *const Lane) !?[]const proto.StagedFile {
+        const io = self.owner.io;
+        if (self.staged.len == 0) return &.{};
+        var work = try Io.Dir.cwd().openDir(io, self.layout.work, .{});
+        defer work.close(io);
+        const files = try self.owner.arena.alloc(proto.StagedFile, self.staged.len);
+        var left = self.request.max_stage_bytes;
+        for (files, self.staged, 0..) |*file, *item, index| {
+            const stat = try work.statFile(io, item.staged, .{ .follow_symlinks = false });
+            left = std.math.sub(u64, left, stat.size) catch return null;
+            file.* = .{
+                .idx = @intCast(index),
+                .path = item.staged,
+                .mode = if (builtin.os.tag == .windows) 0o644 else stat.permissions.toMode() & 0o777,
+                .size = stat.size,
+                .sha256 = item.digest.?,
+            };
+        }
+        return files;
     }
 
     /// Runs the hooks and the command, and writes down how they ended.
@@ -346,6 +649,14 @@ const Lane = struct {
         try owner.log.print("jig lane: {s} in {s}\n", .{ self.layout.name, self.receipt.workspace });
         if (self.receipt.mode == .staged_files) try owner.log.print("jig lane: key {s}\n", .{self.layout.key});
         signals.catchAll();
+        self.tee = .{ .activity = .init(io), .echoes = @splat(!self.request.logs_only) };
+        defer self.closeLogs();
+        if (self.request.logs_only) try self.openLogs();
+        self.receipt.host_id = try process.hostName(owner.arena, owner.environ);
+        self.receipt.lease_id = self.receipt.run_id;
+        self.receipt.runtime_kind = "process";
+        self.receipt.checkpoint = .leased;
+        try self.save();
 
         const began = Io.Clock.awake.now(io);
         var hooks: std.ArrayList(receipt_ns.Hook) = .empty;
@@ -357,7 +668,8 @@ const Lane = struct {
             if (!hooks_passed) break;
         }
         var outcome: Outcome = .{ .code = EXIT_LANE };
-        if (hooks_passed) self.receipt.command, outcome = try self.start(self.request.command, false);
+        const ran = hooks_passed;
+        if (ran) self.receipt.command, outcome = try self.start(self.request.command, false);
         for (self.profile.after) |hook| {
             const result, _ = try self.start(try owner.anchor(hook.argv), true);
             try hooks.append(owner.arena, .{ .phase = .after, .command = result });
@@ -366,13 +678,23 @@ const Lane = struct {
         for (hooks.items) |*hook| if (!hook.command.passed()) {
             try owner.log.print("jig lane: a hook {t} the command failed: {s}\n", .{ hook.phase, hook.command.program });
         };
-        // The command keeps the last word when it failed itself.
-        if (!hooks_passed and outcome == .code and outcome.code == 0) outcome = .{ .code = EXIT_LANE };
-
-        self.receipt.state = .finished;
         self.receipt.hooks = hooks.items;
         self.receipt.duration_ms = since(io, began);
-        self.receipt.exit_code = if (outcome == .code) outcome.code else null;
+        switch (outcome) {
+            .code => |code| {
+                if (ran) self.receipt.exit_code = code;
+                if (signals.noted() or self.is_interrupted) {
+                    self.receipt.finish(.cancelled, "signal");
+                } else {
+                    self.receipt.finish(if (hooks_passed and code == 0) .passed else .failed, if (hooks_passed) null else "a hook failed");
+                }
+            },
+            .signal => |signal| {
+                self.receipt.signal = @intCast(@backingInt(signal));
+                if (signals.noted() or self.is_interrupted) self.receipt.finish(.cancelled, "signal") else self.receipt.finish(.failed, null);
+            },
+            .stopped => |ending| self.receipt.finish(.timed_out, @tagName(ending)),
+        }
         const shims = try owner.arena.alloc(receipt_ns.Shim, self.profile.shims.len);
         for (shims, self.profile.shims) |*to, *from| to.* = .{
             .name = from.name,
@@ -384,12 +706,9 @@ const Lane = struct {
             info.head_commit = try owner.vcs().commit(self.receipt.workspace, "HEAD");
             info.dirty = try owner.vcs().isDirty(self.receipt.workspace);
         }
-        try self.save();
-        try owner.log.print("jig lane: receipt {s}\n", .{self.layout.receipt});
-        return switch (outcome) {
-            .code => |code| code,
-            .signal => |signal| signals.endBy(signal),
-        };
+        const code = try self.conclude();
+        // A lane that was cancelled has no word of the command to pass on.
+        return if (outcome == .signal and self.receipt.outcome == .failed) signals.endBy(outcome.signal) else code;
     }
 
     fn start(self: *Lane, argv: []const []const u8, is_hook: bool) !struct { receipt_ns.Command, Outcome } {
@@ -399,6 +718,11 @@ const Lane = struct {
         const own = try owner.arena.dupe([]const u8, argv);
         // A bare name is looked up in the `PATH` of this process, which has no shims.
         if (try shim.find(owner.arena, &self.layout, self.profile.shims, argv[0])) |copy| own[0] = copy;
+        // The limits are for the command alone.
+        const limits: process.Limits = if (is_hook) .{} else self.limitsOf();
+        if (limits.isSet()) try process.enterJob();
+        const is_watched = limits.idle_timeout_s != null;
+        const logs: [2]?Io.File = if (is_hook) .{ null, null } else self.tee.logs;
         const begin = Io.Clock.awake.now(io);
         // Input and output belong to the command alone. On Windows, stderr cannot
         // be handed on when it is a pipe, so the output of a hook is copied.
@@ -408,11 +732,21 @@ const Lane = struct {
             .cwd = .{ .path = self.receipt.workspace },
             .environ_map = &self.environ,
             .stdin = if (is_hook) .ignore else .inherit,
-            .stdout = if (is_copied) .pipe else if (is_hook) .{ .file = .stderr() } else .inherit,
+            .stdout = if (is_copied or is_watched) .pipe else if (is_hook) .{ .file = .stderr() } else if (logs[0]) |log| .{ .file = log } else .inherit,
+            .stderr = if (is_watched) .pipe else if (logs[1]) |log| .{ .file = log } else .inherit,
+            .pgid = if (limits.isSet()) process.own_group else null,
+            .request_resource_usage_statistics = !is_hook,
         }) catch |err| {
             try owner.log.print("jig lane: cannot start {s}: {t}\n", .{ result.program, err });
             return .{ result, .{ .code = if (err == error.FileNotFound) shim.EXIT_NOT_FOUND else shim.EXIT_DENIED } };
         };
+        // Whatever fails from here on, the command does not go on without us.
+        errdefer process.abandon(io, &child, if (limits.isSet()) .group else .process);
+        if (!is_hook) {
+            self.receipt.checkpoint = .started;
+            try self.save();
+        }
+        if (limits.isSet()) return self.watch(&child, limits, result, begin);
         signals.follow(&child);
         const term = term: {
             if (!is_copied) {
@@ -426,6 +760,7 @@ const Lane = struct {
             break :term try relay.wait(io, &child);
         };
         result.duration_ms = since(io, begin);
+        if (!is_hook) self.receipt.memory_peak_bytes = process.peakOf(&child);
         switch (term) {
             .exited => |code| {
                 result.exit_code = code;
@@ -437,6 +772,42 @@ const Lane = struct {
             },
             .stopped, .unknown => return .{ result, .{ .code = shim.EXIT_DENIED } },
         }
+    }
+
+    /// Waits for a command that has a time limit, and stops all of it at the end.
+    fn watch(self: *Lane, child: *std.process.Child, limits: process.Limits, started: receipt_ns.Command, begin: Io.Timestamp) !struct { receipt_ns.Command, Outcome } {
+        const owner = self.owner;
+        const io = owner.io;
+        var result = started;
+        signals.followGroup(child);
+        // `watch` closes them.
+        const outputs: [2]?Io.File = .{ child.stdout, child.stderr };
+        child.stdout = null;
+        child.stderr = null;
+        var terminal: ?Terminal = .find(io);
+        const ending = ending: {
+            defer signals.unfollow();
+            break :ending try process.watch(io, child.id.?, .{
+                .limits = limits,
+                .sink = self.tee.sink(),
+                .outputs = outputs,
+                .terminal = if (terminal) |*own| own else null,
+            });
+        };
+        const ended = try process.reap(io, child);
+        result.duration_ms = since(io, begin);
+        self.receipt.memory_peak_bytes = ended.memory_peak_bytes;
+        if (ending != .exited) {
+            if (ended.signal) |signal| result.signal = std.enums.tagName(std.posix.SIG, signal) orelse "unknown";
+            return .{ result, .{ .stopped = ending } };
+        }
+        if (ended.signal) |signal| {
+            result.signal = std.enums.tagName(std.posix.SIG, signal) orelse "unknown";
+            self.is_interrupted = if (terminal) |*own| own.isInterrupt(signal) else false;
+            return .{ result, .{ .signal = signal } };
+        }
+        result.exit_code = ended.exit_code;
+        return .{ result, .{ .code = ended.exit_code.? } };
     }
 };
 
