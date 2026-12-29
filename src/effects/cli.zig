@@ -142,14 +142,21 @@ fn run(ctx: *const Context, arguments: *const Arguments) !u8 {
                 return fail(ctx, "{s} has no --emit-effects; a zig-bnc that has it is required to regenerate the lockfile", .{compiler.path});
             }
             const actual = try emitEffects(ctx, compiler.path, arguments);
+            var text: Io.Writer.Allocating = .init(ctx.arena);
+            try lockfile.writeCanonical(&text.writer, actual);
+            if (text.written().len > lockfile.MAX_LOCKFILE_BYTES) {
+                return fail(ctx, "{s} would exceed {d} bytes", .{ arguments.lockfile, lockfile.MAX_LOCKFILE_BYTES });
+            }
             var file = Io.Dir.cwd().createFileAtomic(ctx.io, arguments.lockfile, .{ .replace = true }) catch |err| {
                 return fail(ctx, "cannot write {s}: {t}", .{ arguments.lockfile, err });
             };
             defer file.deinit(ctx.io);
-            var text: Io.Writer.Allocating = .init(ctx.arena);
-            try lockfile.writeCanonical(&text.writer, actual);
-            try file.file.writeStreamingAll(ctx.io, text.written());
-            try file.replace(ctx.io);
+            file.file.writeStreamingAll(ctx.io, text.written()) catch |err| {
+                return fail(ctx, "cannot write {s}: {t}", .{ arguments.lockfile, err });
+            };
+            file.replace(ctx.io) catch |err| {
+                return fail(ctx, "cannot replace {s}: {t}", .{ arguments.lockfile, err });
+            };
             return 0;
         },
     }
