@@ -198,6 +198,7 @@ pub fn build(b: *std.Build) void {
         "--exempt", "src/env/cli.zig",
         "--exempt", "src/env/hydrate.zig",
         "--exempt", "src/env/unpack.zig",
+        "--exempt", "src/effects/cli.zig",
         "--exempt", "src/placement/cli.zig",
         "--exempt", "src/placement/repo.zig",
         "--exempt", "src/affected_tests_cli.zig",
@@ -365,6 +366,32 @@ pub fn build(b: *std.Build) void {
     const env_test_step = b.step("test-env", "Run only the tests of `jig-env`, without network");
     env_test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = env.root_module })).step);
     env_test_step.dependOn(&run_env_e2e_tests.step);
+
+    // Without a compiler that emits effects, it runs `static-check` in its own process.
+    const effects = b.addExecutable(.{
+        .name = "jig-effects",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/effects/cli.zig"),
+            .target = target,
+            .optimize = .safe,
+            .imports = &.{
+                .{ .name = "jig", .module = mod },
+                .{ .name = "static_check_cli", .module = static_check.root_module },
+            },
+        }),
+    });
+    b.installArtifact(effects);
+
+    const effects_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/effects/root.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const effects_test_step = b.step("test-effects", "Run only the tests of `jig-effects`");
+    effects_test_step.dependOn(&b.addRunArtifact(effects_tests).step);
+    effects_test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = effects.root_module })).step);
 
     // Runs on the build host, and hashes every source file, so it is always
     // optimized.
@@ -615,6 +642,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(gate_test_step);
     test_step.dependOn(repo_check_test_step);
     test_step.dependOn(env_test_step);
+    test_step.dependOn(effects_test_step);
 
     // The example is a package of its own, as a project with a contract would be.
     const prove_placement = std.Build.Step.Run.create(b, "prove the example contract");
@@ -705,6 +733,7 @@ pub fn build(b: *std.Build) void {
     portable_test_step.dependOn(gate_test_step);
     portable_test_step.dependOn(repo_check_test_step);
     portable_test_step.dependOn(env_test_step);
+    portable_test_step.dependOn(effects_test_step);
 
     // A package of its own, which uses jig the way a dependent project does.
     const consumer_smoke = std.Build.Step.Run.create(b, "build the example consumer");
