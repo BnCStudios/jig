@@ -257,14 +257,13 @@ const Worker = struct {
 
     fn execute(self: *Worker, argv: []const []const u8, work: []const u8, begin: i64, deadline_s: ?u32, is_hook: bool) !Reply.Done {
         const io = self.io;
-        const remaining_s: ?u32 = if (deadline_s) |seconds| blk: {
-            const elapsed_ms = output.now(io) - begin;
-            if (elapsed_ms >= @as(i64, seconds) * 1000) {
+        const deadline_ms: ?i64 = if (deadline_s) |seconds| blk: {
+            const end_ms = begin + @as(i64, seconds) * 1000;
+            if (output.now(io) >= end_ms) {
                 self.stop.set(io);
                 return .{ .exit_code = receipt.EXIT_LANE };
             }
-            const left_ms = @as(i64, seconds) * 1000 - elapsed_ms;
-            break :blk @intCast(@divCeil(left_ms, 1000));
+            break :blk end_ms;
         } else null;
         self.is_hook = is_hook;
         var child = std.process.spawn(io, .{
@@ -292,7 +291,7 @@ const Worker = struct {
         child.stdout = null;
         child.stderr = null;
         const ending = try process.watch(io, child.id.?, .{
-            .limits = .{ .timeout_s = remaining_s },
+            .deadline_ms = deadline_ms,
             .sink = .{ .context = self, .activity = &self.activity, .writeFn = pass },
             .outputs = outputs,
             .stop = &self.stop,

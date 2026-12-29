@@ -39,6 +39,8 @@ pub const Limits = struct {
 
 pub const Watch = struct {
     limits: Limits = .{},
+    /// Absolute awake-clock deadline in milliseconds, overriding `limits.timeout_s`.
+    deadline_ms: ?i64 = null,
     /// Takes the outputs that are pipes. `watch` closes them, also when it fails.
     sink: output.Sink,
     outputs: [2]?Io.File = .{ null, null },
@@ -79,7 +81,7 @@ pub fn watch(io: Io, id: Child.Id, options: Watch) !Ending {
             open += 1;
         };
         try select.concurrent(.exited, awaitExit, .{ io, id, options.terminal });
-        if (options.limits.isSet()) try select.concurrent(.expired, expire, .{ activity, options.limits });
+        if (options.limits.isSet() or options.deadline_ms != null) try select.concurrent(.expired, expire, .{ activity, options.limits, options.deadline_ms });
         if (options.stop) |stop| try select.concurrent(.stopped, Io.Event.wait, .{ stop, io });
         while (true) switch (try select.await()) {
             .exited => |result| {
@@ -114,11 +116,11 @@ pub fn watch(io: Io, id: Child.Id, options: Watch) !Ending {
 }
 
 /// Sleeps until one of the limits is over.
-fn expire(activity: *const output.Activity, limits: Limits) Io.Cancelable!Ending {
+fn expire(activity: *const output.Activity, limits: Limits, deadline_ms: ?i64) Io.Cancelable!Ending {
     const begin = output.now(activity.io);
+    const end = deadline_ms orelse deadline(begin, limits.timeout_s);
     while (true) {
         const current = output.now(activity.io);
-        const end = deadline(begin, limits.timeout_s);
         const quiet = deadline(activity.last(), limits.idle_timeout_s);
         if (current >= @min(end, quiet)) return if (end <= quiet) .timeout else .idle_timeout;
         try activity.io.sleep(.fromMilliseconds(@min(end, quiet) - current), .awake);
