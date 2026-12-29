@@ -12,7 +12,7 @@ Fixes land on `main` and go into the next release.
 ## Report a vulnerability
 
 Report it privately through
-[GitHub Private Vulnerability Reporting](https://github.com/William-BnCRocks/jig/security/advisories/new).
+[GitHub Private Vulnerability Reporting](https://github.com/BnCStudios/jig/security/advisories/new).
 Do not open a public issue.
 
 Include the version or commit, the platform, the output of `zig version`, and the
