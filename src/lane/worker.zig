@@ -161,7 +161,7 @@ const Worker = struct {
 
     /// For people. What the command writes goes another way.
     fn complain(self: *Worker, comptime format: []const u8, args: anytype) void {
-        var stderr = Io.File.stderr().writerStreaming(self.io, &.{});
+        var stderr = process.stdFile(Io.File.stderr()).writerStreaming(self.io, &.{});
         stderr.interface.print("jig lane " ++ command ++ ": " ++ format ++ "\n", args) catch {};
     }
 
@@ -404,9 +404,9 @@ pub fn main(arena: Allocator, io: Io, environ: *Environ.Map) !u8 {
         .arena = arena,
         .io = io,
         .environ = environ,
-        .reader = Io.File.stdin().readerStreaming(io, try arena.alloc(u8, 16 * 1024)),
+        .reader = process.stdFile(Io.File.stdin()).readerStreaming(io, try arena.alloc(u8, 16 * 1024)),
         .frame = try arena.create([proto.MAX_CONTROL_BYTES]u8),
-        .writer = Io.File.stdout().writerStreaming(io, try arena.alloc(u8, 4096)),
+        .writer = process.stdFile(Io.File.stdout()).writerStreaming(io, try arena.alloc(u8, 4096)),
         .activity = .init(io),
         .stdin = .init(try arena.alloc(u8, QUEUE_BYTES)),
     };

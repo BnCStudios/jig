@@ -251,6 +251,27 @@ const wait = if (builtin.os.tag == .linux) struct {
 /// What ends with a command: the process group that it leads, or only itself.
 pub const Scope = enum { group, process };
 
+/// Detects whether an inherited Windows stdio handle (e.g. from OpenSSH) was opened
+/// for asynchronous I/O so `std.Io.File` uses the overlapped APC path instead of
+/// panicking on `STATUS_PENDING`.
+pub fn stdFile(file: Io.File) Io.File {
+    if (!is_windows) return file;
+    var iosb: windows.IO_STATUS_BLOCK = undefined;
+    var info: windows.FILE.MODE.INFORMATION = undefined;
+    if (windows.ntdll.NtQueryInformationFile(
+        file.handle,
+        &iosb,
+        &info,
+        @sizeOf(windows.FILE.MODE.INFORMATION),
+        .Mode,
+    ) == .SUCCESS) {
+        var out = file;
+        out.flags.nonblocking = info.Mode.IO == .ASYNCHRONOUS;
+        return out;
+    }
+    return file;
+}
+
 /// On Windows, the job object takes care of the rest of the tree once this process
 /// exits.
 fn terminate(id: Child.Id, scope: Scope) void {

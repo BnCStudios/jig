@@ -391,7 +391,7 @@ fn pump(connection: *Connection) Io.Cancelable!void {
     const io = connection.program.io;
     var buffer: [proto.MAX_DATA_BYTES]u8 = undefined;
     while (true) {
-        const len = Io.File.stdin().readStreaming(io, &.{&buffer}) catch |err| switch (err) {
+        const len = process.stdFile(Io.File.stdin()).readStreaming(io, &.{&buffer}) catch |err| switch (err) {
             error.Canceled => |e| return e,
             // Without an input there is nothing more to come either.
             else => 0,
