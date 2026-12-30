@@ -986,6 +986,9 @@ fn isCodePath(path: []const u8) bool {
 fn isReviewCitation(comment: []const u8) bool {
     if (std.ascii.findIgnoreCasePos(comment, 0, "[bot]") != null) return true;
     if (std.ascii.findIgnoreCasePos(comment, 0, "coderabbit") != null) return true;
+    if (std.ascii.findIgnoreCasePos(comment, 0, "#discussion_r") != null) return true;
+    if (std.ascii.findIgnoreCasePos(comment, 0, "#pullrequestreview-") != null) return true;
+    if (std.ascii.findIgnoreCasePos(comment, 0, "#issuecomment-") != null) return true;
     const has_context =
         std.ascii.findIgnoreCasePos(comment, 0, "regression") != null or
         std.ascii.findIgnoreCasePos(comment, 0, "review") != null or
@@ -997,8 +1000,8 @@ fn isReviewCitation(comment: []const u8) bool {
         if (hash > 0 and !std.ascii.isWhitespace(comment[hash - 1])) continue;
         var end = pos;
         while (end < comment.len and std.ascii.isDigit(comment[end])) : (end += 1) {}
-        if (end - pos < 7) continue;
-        // Skip hex color literals such as `#112233aa`.
+        // GitHub comment IDs are 9+ digits, avoiding 6- and 8-digit RGBA hex colors like `#11223344`.
+        if (end - pos < 9) continue;
         if (end < comment.len and std.ascii.isHex(comment[end])) continue;
         return true;
     }
@@ -1015,16 +1018,19 @@ test "review bot and comment ID citations are rejected in code comments" {
         \\// Regression tests for some-reviewer[bot] #1234567890:
         \\// Regression tests for CodeRabbit #6189675825:
         \\// Regression tests for reviewer #9876543210:
+        \\// Review: https://github.com/org/repo/pull/42#discussion_r1234567890
         \\const color = "#11223344";
+        \\// Regression test for #11223344 parsing
         \\// GLB buffer validation
         \\// Color literal #112233aa in a comment
         \\
     );
-    try testing.expectEqual(3, checker.findings.items.len);
+    try testing.expectEqual(4, checker.findings.items.len);
     try testing.expectEqual(.review_comment, checker.findings.items[0].rule);
     try testing.expectEqual(@as(?usize, 1), checker.findings.items[0].line);
     try testing.expectEqual(@as(?usize, 2), checker.findings.items[1].line);
     try testing.expectEqual(@as(?usize, 3), checker.findings.items[2].line);
+    try testing.expectEqual(@as(?usize, 4), checker.findings.items[3].line);
 }
 
 test "stale GitHub owner URLs are reported without matching sibling repos" {
