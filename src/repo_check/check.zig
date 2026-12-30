@@ -257,6 +257,11 @@ pub const Checker = struct {
             while (std.ascii.findIgnoreCasePos(line, pos, marker)) |at| {
                 const after_host = at + marker.len;
                 pos = after_host;
+                // Require a hostname boundary so lookalikes like `notgithub.com/` do not match.
+                if (at > 0) {
+                    const prev = line[at - 1];
+                    if (std.ascii.isAlphanumeric(prev) or prev == '-' or prev == '.' or prev == '_') continue;
+                }
                 const slash = std.mem.findScalarPos(u8, line, after_host, '/') orelse continue;
                 const owner = line[after_host..slash];
                 if (owner.len == 0 or std.mem.findAny(u8, owner, " \t\"'<>()[]{}") != null) continue;
@@ -957,11 +962,12 @@ test "stale GitHub owner URLs are reported without matching sibling repos" {
         \\https://github.com/OldOrg/app/releases
         \\https://github.com/NewOrg/app/releases
         \\https://github.com/OldOrg/app-extra/releases
+        \\https://notgithub.com/OldOrg/app/releases
         \\https://github.com/OldOrg/app.git
         \\
     );
     try testing.expectEqual(2, checker.findings.items.len);
     try testing.expectEqual(.stale_repo_owner, checker.findings.items[0].rule);
     try testing.expectEqual(@as(?usize, 1), checker.findings.items[0].line);
-    try testing.expectEqual(@as(?usize, 4), checker.findings.items[1].line);
+    try testing.expectEqual(@as(?usize, 5), checker.findings.items[1].line);
 }
