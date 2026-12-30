@@ -31,7 +31,7 @@ zig build --release=safe
 Builds all tools supported on the current OS into `zig-out/bin/`. To use `jig` from a `build.zig`, add it to `build.zig.zon`:
 
 ```sh
-zig fetch --save "https://github.com/BnCStudios/jig/archive/refs/tags/v0.1.0.tar.gz"
+zig fetch --save "https://github.com/BnCStudios/jig/archive/refs/tags/v0.2.0.tar.gz"
 ```
 
 Only `jig` and the `codemode` module depend on `turret`. Pass `.codemode = false` in `b.dependency("jig", .{ .codemode = false })` to skip that fetch. See [`examples/consumer_smoke`](examples/consumer_smoke/build.zig) for a minimal integration with `jig.addTestAffected` and `jig.fast_check.addCheckStep`.
@@ -55,14 +55,14 @@ zig build test-affected -- --all
 
 # Check repo hygiene (Tier A public, Tier B private denylist)
 repo-check --check-zig-fmt .
-repo-check --staged --denylist "$BNC_NAME_GUARD_LIST" --value-blind .
+repo-check --staged --denylist ../denylist.txt --value-blind .
 
 # Static rules, boundary placement, and non-Zig allowlist
 static-check src/
 placement prove && placement check .
 non-zig .
 
-# Effect lockfile (uses zig-bnc post-Sema/AIR when present, static-check otherwise)
+# Effect lockfile (update requires zig-bnc; check falls back to static-check on stock Zig)
 jig-effects probe
 jig-effects update --lockfile effects.lock.zon -- src/root.zig
 jig-effects check --lockfile effects.lock.zon -- src/root.zig

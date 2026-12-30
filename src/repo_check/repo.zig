@@ -66,7 +66,11 @@ pub fn checkRepo(gpa: Allocator, io: Io, arena: Allocator, settings: *const Sett
 
     const files = try arena.alloc(rules.File, tracked.len);
     for (files, tracked) |*file, entry| file.* = entry.file;
-    var checker: rules.Checker = try .init(arena, files, settings.rules);
+    var options = settings.rules;
+    if (options.origin_slug == null) {
+        if (originSlug(gpa, io, arena, settings, top)) |slug| options.origin_slug = slug;
+    }
+    var checker: rules.Checker = try .init(arena, files, options);
     try checker.checkPaths();
     for (tracked) |entry| {
         if (entry.file.mode == .link or entry.file.mode == .submodule) continue;
@@ -84,6 +88,7 @@ pub fn checkRepo(gpa: Allocator, io: Io, arena: Allocator, settings: *const Sett
         defer gpa.free(bytes);
         try checker.checkFile(entry.file.path, bytes);
     }
+    try checker.finish();
     if (settings.fmt_zig) |zig| if (checker.hasZig()) {
         if (!settings.is_staged) {
             try checkFormat(gpa, io, arena, zig, top, &checker);
@@ -191,6 +196,28 @@ fn parseListing(arena: Allocator, listing: []const u8) ![]const Tracked {
         } });
     }
     return tracked.items;
+}
+
+fn originSlug(gpa: Allocator, io: Io, arena: Allocator, settings: *const Settings, dir: []const u8) ?[]const u8 {
+    var sink: Io.Writer.Discarding = .init(&.{});
+    const out = git(gpa, io, arena, settings, dir, &.{ "remote", "get-url", "origin" }, &sink.writer) catch return null;
+    const url = std.mem.trim(u8, out, " \t\r\n");
+    return parseGitHubSlug(url);
+}
+
+pub fn parseGitHubSlug(url: []const u8) ?[]const u8 {
+    const after_host = if (std.ascii.findIgnoreCasePos(url, 0, "github.com/")) |at|
+        url[at + "github.com/".len ..]
+    else if (std.ascii.findIgnoreCasePos(url, 0, "github.com:")) |at|
+        url[at + "github.com:".len ..]
+    else
+        return null;
+    const trimmed = std.mem.trimEnd(u8, after_host, "/");
+    const no_git = std.mem.cutSuffix(u8, trimmed, ".git") orelse trimmed;
+    const slash = std.mem.findScalar(u8, no_git, '/') orelse return null;
+    if (slash == 0 or slash + 1 >= no_git.len) return null;
+    if (std.mem.findScalarPos(u8, no_git, slash + 1, '/') != null) return null;
+    return no_git;
 }
 
 /// What `git` prints, allocated with `allocator`.
@@ -327,4 +354,12 @@ test "the listing of git is read, with each path once" {
         .{ .oid = "ee", .file = .{ .path = "f", .mode = .submodule } },
     }), tracked);
     try testing.expectError(error.UnexpectedGitOutput, parseListing(arena, "100644 aa 0 a"));
+}
+
+test "parseGitHubSlug handles https and ssh remotes" {
+    try testing.expectEqualStrings("BnCStudios/jig", parseGitHubSlug("https://github.com/BnCStudios/jig.git").?);
+    try testing.expectEqualStrings("BnCStudios/jig", parseGitHubSlug("https://github.com/BnCStudios/jig/").?);
+    try testing.expectEqualStrings("BnCStudios/jig", parseGitHubSlug("git@github.com:BnCStudios/jig.git").?);
+    try testing.expectEqualStrings("BnCStudios/jig", parseGitHubSlug("ssh://git@github.com/BnCStudios/jig").?);
+    try testing.expectEqual(null, parseGitHubSlug("https://example.com/org/repo.git"));
 }

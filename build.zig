@@ -304,8 +304,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(repo_check);
-    // The README is the only manual, so it is longer than the default allows.
-    const run_repo_check = addRepoCheckStep(b, repo_check, .{ .max_readme_bytes = 48 * 1024 });
+    const run_repo_check = addRepoCheckStep(b, repo_check, .{ .check_zig_fmt = true });
 
     // These run the built `repo-check` in git repos made for it.
     const repo_check_paths = b.addOptions();

@@ -35,6 +35,8 @@ pub const Options = struct {
     denied: []const []const u8 = &.{},
     /// Keep `denied` out of every finding.
     is_value_blind: bool = false,
+    /// GitHub `owner/repo` slug of `origin` for checking stale owner URLs.
+    origin_slug: ?[]const u8 = null,
 };
 
 pub const Rule = enum {
@@ -50,6 +52,8 @@ pub const Rule = enum {
     zig_version,
     zig_fmt,
     denylist,
+    stale_release_tag,
+    stale_repo_owner,
 };
 
 pub const Finding = struct {
@@ -89,6 +93,13 @@ pub const Checker = struct {
     /// Every file, and every directory that leads to one.
     paths: std.StringHashMapUnmanaged(void) = .empty,
     findings: std.ArrayList(Finding) = .empty,
+    manifest_version: ?[]const u8 = null,
+    readme_refs: std.ArrayList(TagRef) = .empty,
+
+    const TagRef = struct {
+        line: usize,
+        version: []const u8,
+    };
 
     pub fn init(arena: Allocator, files: []const File, options: Options) Allocator.Error!Checker {
         var self: Checker = .{ .arena = arena, .options = options, .files = files };
@@ -174,9 +185,101 @@ pub const Checker = struct {
         if (!self.options.allow_dashes) try self.checkDashes(path, bytes);
         try self.checkWorkarounds(path, bytes);
         try self.checkDenied(path, bytes);
-        if (is_readme) try self.checkLinks(path, bytes);
+        if (is_readme) {
+            try self.checkLinks(path, bytes);
+            try self.collectReadmeTags(bytes);
+        }
+        if (self.options.origin_slug) |slug| try self.checkStaleOwner(path, bytes, slug);
         if (self.options.has_oss and std.mem.eql(u8, path, ".gitattributes")) try self.checkAttributes(path, bytes);
         if (self.hasZig() and std.mem.eql(u8, path, "build.zig.zon")) try self.checkZigVersion(path, bytes);
+    }
+
+    /// Runs cross-file rules after every tracked file has been inspected.
+    pub fn finish(self: *Checker) Allocator.Error!void {
+        const version = self.manifest_version orelse return;
+        for (self.readme_refs.items) |ref| {
+            if (!std.mem.eql(u8, ref.version, version)) {
+                try self.add(.stale_release_tag, "README.md", ref.line, "install tag v{s} does not match build.zig.zon version {s}", .{ ref.version, version });
+            }
+        }
+    }
+
+    fn collectReadmeTags(self: *Checker, text: []const u8) Allocator.Error!void {
+        const marker = "archive/refs/tags/v";
+        const own_repo: ?[]const u8 = if (self.options.origin_slug) |slug|
+            if (std.mem.cutScalar(u8, slug, '/')) |parts| parts[1] else null
+        else
+            null;
+        var lines: Lines = .init(text);
+        while (lines.next()) |line| {
+            var pos: usize = 0;
+            while (std.mem.findPos(u8, line, pos, marker)) |at| {
+                const start = at + marker.len;
+                const end = std.mem.find(u8, line[start..], ".tar.gz") orelse std.mem.find(u8, line[start..], ".zip") orelse {
+                    pos = start;
+                    continue;
+                };
+                if (own_repo) |repo_name| {
+                    // Only check archive URLs whose preceding path segment matches this repo.
+                    const before = line[0..at];
+                    const has_slash = std.mem.endsWith(u8, before, "/");
+                    const trimmed = if (has_slash) before[0 .. before.len - 1] else before;
+                    if (!has_slash or trimmed.len < repo_name.len) {
+                        pos = start + end;
+                        continue;
+                    }
+                    const seg_start = trimmed.len - repo_name.len;
+                    const seg = trimmed[seg_start..];
+                    const boundary_ok = seg_start == 0 or trimmed[seg_start - 1] == '/';
+                    if (!boundary_ok or !std.ascii.eqlIgnoreCase(seg, repo_name)) {
+                        pos = start + end;
+                        continue;
+                    }
+                }
+                const ver = line[start .. start + end];
+                if (ver.len > 0) {
+                    if (std.SemanticVersion.parse(ver)) |_| {
+                        try self.readme_refs.append(self.arena, .{ .line = lines.number, .version = try self.arena.dupe(u8, ver) });
+                    } else |_| {}
+                }
+                pos = start + end;
+            }
+        }
+    }
+
+    fn checkStaleOwner(self: *Checker, path: []const u8, text: []const u8, slug: []const u8) Allocator.Error!void {
+        const expected_owner, const repo_name = std.mem.cutScalar(u8, slug, '/') orelse return;
+        const marker = "github.com/";
+        var lines: Lines = .init(text);
+        while (lines.next()) |line| {
+            var pos: usize = 0;
+            while (std.ascii.findIgnoreCasePos(line, pos, marker)) |at| {
+                const after_host = at + marker.len;
+                pos = after_host;
+                const slash = std.mem.findScalarPos(u8, line, after_host, '/') orelse continue;
+                const owner = line[after_host..slash];
+                if (owner.len == 0 or std.mem.findAny(u8, owner, " \t\"'<>()[]{}") != null) continue;
+                const repo_start = slash + 1;
+                if (line.len < repo_start + repo_name.len) continue;
+                const candidate = line[repo_start .. repo_start + repo_name.len];
+                if (!std.ascii.eqlIgnoreCase(candidate, repo_name)) continue;
+                if (repo_start + repo_name.len < line.len) {
+                    const next = line[repo_start + repo_name.len];
+                    if (std.ascii.isAlphanumeric(next) or next == '-' or next == '_' or next == '.') {
+                        // Allow explicit `.git` suffix after repo name.
+                        const rest = line[repo_start + repo_name.len ..];
+                        if (!std.ascii.startsWithIgnoreCase(rest, ".git") or
+                            (rest.len > 4 and (std.ascii.isAlphanumeric(rest[4]) or rest[4] == '-' or rest[4] == '_')))
+                        {
+                            continue;
+                        }
+                    }
+                }
+                if (!std.ascii.eqlIgnoreCase(owner, expected_owner)) {
+                    try self.add(.stale_repo_owner, path, lines.number, "stale GitHub owner '{s}/{s}'; origin is '{s}'", .{ owner, candidate, slug });
+                }
+            }
+        }
     }
 
     fn checkSize(self: *Checker, rule: Rule, path: []const u8, size: usize, max: usize) Allocator.Error!void {
@@ -252,7 +355,10 @@ pub const Checker = struct {
     }
 
     fn checkZigVersion(self: *Checker, path: []const u8, text: []const u8) Allocator.Error!void {
-        const Manifest = struct { minimum_zig_version: ?[]const u8 = null };
+        const Manifest = struct {
+            version: ?[]const u8 = null,
+            minimum_zig_version: ?[]const u8 = null,
+        };
         var diagnostics: std.zon.parse.Diagnostics = undefined;
         const manifest = std.zon.parse.fromSlice(Manifest, .{
             .gpa = self.arena,
@@ -264,6 +370,11 @@ pub const Checker = struct {
             error.OutOfMemory => |e| return e,
             error.ParseZon => return self.add(.zig_version, path, null, "cannot be parsed", .{}),
         };
+        if (manifest.version) |pkg_ver| {
+            if (std.SemanticVersion.parse(pkg_ver)) |_| {
+                self.manifest_version = try self.arena.dupe(u8, pkg_ver);
+            } else |_| {}
+        }
         const version = manifest.minimum_zig_version orelse return self.add(.zig_version, path, null, "has no minimum_zig_version", .{});
         _ = std.SemanticVersion.parse(version) catch
             try self.add(.zig_version, path, null, "minimum_zig_version '{s}' is not a version", .{version});
@@ -791,4 +902,57 @@ test "denied terms are found in any case, and hidden wherever they are" {
     const link = try fixture.check(&.{}, "README.md", "[a](Zebra.md)", .{ .denied = terms, .is_value_blind = true });
     try testing.expectEqual(2, link.len);
     try testing.expectStringEndsWith(link[1].message, "not tracked: ***.md");
+}
+
+test "stale release tags in README are reported against build.zig.zon" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const files = [_]File{ .{ .path = "build.zig" }, .{ .path = "build.zig.zon" }, .{ .path = "README.md" } };
+
+    var bad: Checker = try .init(arena, &files, .{ .has_oss = false });
+    try bad.checkFile("README.md", "fetch https://github.com/org/app/archive/refs/tags/v0.1.0.tar.gz\n");
+    try bad.checkFile("build.zig.zon", ".{ .name = .app, .version = \"0.2.0\", .minimum_zig_version = \"0.17.1\" }\n");
+    try bad.finish();
+    try testing.expectEqual(1, bad.findings.items.len);
+    try testing.expectEqual(.stale_release_tag, bad.findings.items[0].rule);
+    try testing.expectEqual(@as(?usize, 1), bad.findings.items[0].line);
+
+    var good: Checker = try .init(arena, &files, .{ .has_oss = false });
+    try good.checkFile("build.zig.zon", ".{ .name = .app, .version = \"0.2.0\", .minimum_zig_version = \"0.17.1\" }\n");
+    try good.checkFile("README.md", "fetch https://github.com/org/app/archive/refs/tags/v0.2.0.tar.gz\n");
+    try good.finish();
+    try testing.expectEqual(0, good.findings.items.len);
+
+    var scoped: Checker = try .init(arena, &files, .{ .has_oss = false, .origin_slug = "NewOrg/app" });
+    try scoped.checkFile("build.zig.zon", ".{ .name = .app, .version = \"0.2.0\", .minimum_zig_version = \"0.17.1\" }\n");
+    try scoped.checkFile("README.md",
+        \\fetch https://github.com/NewOrg/dep/archive/refs/tags/v9.9.9.tar.gz
+        \\fetch https://github.com/NewOrg/app/archive/refs/tags/v0.1.0.tar.gz
+        \\
+    );
+    try scoped.finish();
+    try testing.expectEqual(1, scoped.findings.items.len);
+    try testing.expectEqual(.stale_release_tag, scoped.findings.items[0].rule);
+    try testing.expectEqual(@as(?usize, 2), scoped.findings.items[0].line);
+}
+
+test "stale GitHub owner URLs are reported without matching sibling repos" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const files = [_]File{.{ .path = "README.md" }};
+
+    var checker: Checker = try .init(arena, &files, .{ .has_oss = false, .origin_slug = "NewOrg/app" });
+    try checker.checkFile("README.md",
+        \\https://github.com/OldOrg/app/releases
+        \\https://github.com/NewOrg/app/releases
+        \\https://github.com/OldOrg/app-extra/releases
+        \\https://github.com/OldOrg/app.git
+        \\
+    );
+    try testing.expectEqual(2, checker.findings.items.len);
+    try testing.expectEqual(.stale_repo_owner, checker.findings.items[0].rule);
+    try testing.expectEqual(@as(?usize, 1), checker.findings.items[0].line);
+    try testing.expectEqual(@as(?usize, 4), checker.findings.items[1].line);
 }

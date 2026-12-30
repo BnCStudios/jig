@@ -4,7 +4,7 @@
 
 | Version | Supported |
 |---|---|
-| `0.1.0` | yes |
+| `0.2.x` | yes |
 | `main` | yes |
 
 Fixes land on `main` and go into the next release.
