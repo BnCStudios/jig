@@ -52,7 +52,7 @@ const Fixture = struct {
         try self.write("SECURITY.md", "Write to us.\n");
         try self.write(".gitattributes", "* text=auto eol=lf\n");
         try self.write("README.md", "# App\n\nSee [the source](src/main.py).\n");
-        try self.write("src/main.py", "print(1)  # says 1\n");
+        try self.write("src/main.py", "print(1)\n");
         const hooks = [_][]const u8{ ".githooks/pre-commit", ".githooks/pre-push" };
         for (hooks) |path| try self.write(path, "#!/bin/sh\n");
         try self.git(&(.{ "update-index", "--chmod=+x" } ++ hooks));
@@ -151,6 +151,10 @@ test "each broken rule fails, and its option turns it off" {
 
     try f.write("a.c", "a();\n// workaround\n");
     try f.expect(1, &.{}, "a.c:2: comment announces a workaround; fix the cause\nrepo-check: 8 files, 1 findings\n");
+
+    try f.write("a.c", "a();\n// plain narration\n");
+    try f.expect(1, &.{}, "a.c:2: comment is not machine-consumed or tagged (SAFETY:/INVARIANT:/WIRE:/ABI:/SECURITY:); remove narration or tag the invariant\nrepo-check: 8 files, 1 findings\n");
+    try f.expect(0, &.{"--allow-unearned-comments"}, "repo-check: 8 files, 0 findings\n");
 }
 
 test "line ends count as they are on disk" {

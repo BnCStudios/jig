@@ -44,8 +44,8 @@ pub const Options = struct {
     is_value_blind: bool = false,
     /// GitHub `owner/repo` slug of `origin` for checking stale owner URLs.
     origin_slug: ?[]const u8 = null,
-    /// Enforce the earned-comments rule (`.off`, `.added`, or `.all`).
-    earned_comments: EarnedComments = .off,
+    /// Enforce the earned-comments rule (`.all`, `.added`, or `.off`).
+    earned_comments: EarnedComments = .all,
     /// Added line ranges per repo-relative path, used when `earned_comments == .added`.
     added_lines: ?*const std.StringHashMapUnmanaged([]const LineRange) = null,
 };
@@ -356,9 +356,9 @@ pub const Checker = struct {
             const was_in_block = state == .block;
             const flags = syntax.scanComment(line, &state, lines.number, &in_earned_block, &in_earned_line_run);
             if (!was_in_block and !flags.saw_line_comment) in_earned_line_run = false;
-            if (flags.workaround)
+            if (flags.workaround) {
                 try self.add(.workaround, path, lines.number, "comment announces a workaround; fix the cause", .{});
-            if (enforce_earned and flags.unearned_comment and lineInRanges(lines.number, added_ranges, self.options.earned_comments)) {
+            } else if (enforce_earned and flags.unearned_comment and lineInRanges(lines.number, added_ranges, self.options.earned_comments)) {
                 try self.add(.unearned_comment, path, lines.number, "comment is not machine-consumed or tagged (SAFETY:/INVARIANT:/WIRE:/ABI:/SECURITY:); remove narration or tag the invariant", .{});
             }
         }
@@ -918,7 +918,7 @@ test "comments that announce a workaround" {
         .{ "a.zig", "    \\\\ // hack\n", &.{} },
         .{ "a.json", "// hack\n", &.{} },
         .{ "a.unheard", "# hack\n// hack\n", &.{ 1, 2 } },
-    }) |case| try fixture.expect(.workaround, case[2], case[0], case[1], .{});
+    }) |case| try fixture.expect(.workaround, case[2], case[0], case[1], .{ .earned_comments = .off });
 }
 
 test "relative links of the README have to lead somewhere" {
@@ -1094,7 +1094,7 @@ test "earned comments mode allows doc/directives/tags and rejects narration" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const files = [_]File{.{ .path = "src/sample.zig" }};
-    var checker: Checker = try .init(arena, &files, .{ .has_oss = false, .earned_comments = .all });
+    var checker: Checker = try .init(arena, &files, .{ .has_oss = false });
     try checker.checkFile("src/sample.zig",
         \\//! Module header line 1.
         \\/// Public doc comment.
@@ -1159,7 +1159,7 @@ test "module doc workaround check and file-top 12-line header cap" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const files = [_]File{.{ .path = "src/sample.zig" }};
-    var checker: Checker = try .init(arena, &files, .{ .has_oss = false, .earned_comments = .all });
+    var checker: Checker = try .init(arena, &files, .{ .has_oss = false });
     try checker.checkFile("src/sample.zig",
         \\//! 1
         \\//! 2

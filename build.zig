@@ -83,8 +83,8 @@ pub const RepoCheckOptions = struct {
     denylist: ?[]const u8 = null,
     /// Never print a term of `denylist`, nor a line that has one.
     value_blind: bool = true,
-    /// Enforce earned-comments rule (`.off`, `.added`, or `.all`).
-    earned_comments: enum { off, added, all } = .off,
+    /// Enforce earned-comments rule (`.all`, `.added`, or `.off`).
+    earned_comments: enum { all, added, off } = .all,
 };
 
 /// Adds a `repo-check` step to a project that depends on jig. It checks the files
@@ -113,9 +113,9 @@ fn addRepoCheckStep(b: *std.Build, cli: *std.Build.Step.Compile, options: RepoCh
         if (options.value_blind) run.addArg("--value-blind");
     }
     switch (options.earned_comments) {
-        .off => {},
+        .all => {},
         .added => run.addArg("--earned-comments-added"),
-        .all => run.addArg("--earned-comments"),
+        .off => run.addArg("--allow-unearned-comments"),
     }
     b.step(options.step_name, "Check the tracked files by rules for any language").dependOn(&run.step);
     return run;
@@ -311,7 +311,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(repo_check);
-    const run_repo_check = addRepoCheckStep(b, repo_check, .{ .check_zig_fmt = true });
+    const run_repo_check = addRepoCheckStep(b, repo_check, .{ .check_zig_fmt = true, .earned_comments = .added });
 
     // These run the built `repo-check` in git repos made for it.
     const repo_check_paths = b.addOptions();
