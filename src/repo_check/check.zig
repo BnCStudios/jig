@@ -205,36 +205,37 @@ pub const Checker = struct {
     }
 
     fn collectReadmeTags(self: *Checker, text: []const u8) Allocator.Error!void {
+        const slug = self.options.origin_slug orelse return;
+        _, const repo_name = std.mem.cutScalar(u8, slug, '/') orelse return;
         const marker = "archive/refs/tags/v";
-        const own_repo: ?[]const u8 = if (self.options.origin_slug) |slug|
-            if (std.mem.cutScalar(u8, slug, '/')) |parts| parts[1] else null
-        else
-            null;
         var lines: Lines = .init(text);
         while (lines.next()) |line| {
             var pos: usize = 0;
             while (std.mem.findPos(u8, line, pos, marker)) |at| {
                 const start = at + marker.len;
-                const end = std.mem.find(u8, line[start..], ".tar.gz") orelse std.mem.find(u8, line[start..], ".zip") orelse {
-                    pos = start;
+                const tar_end = std.mem.find(u8, line[start..], ".tar.gz");
+                const zip_end = std.mem.find(u8, line[start..], ".zip");
+                const end = if (tar_end != null and zip_end != null)
+                    @min(tar_end.?, zip_end.?)
+                else
+                    tar_end orelse zip_end orelse {
+                        pos = start;
+                        continue;
+                    };
+                // Only check archive URLs whose preceding path segment matches this repo.
+                const before = line[0..at];
+                const has_slash = std.mem.endsWith(u8, before, "/");
+                const trimmed = if (has_slash) before[0 .. before.len - 1] else before;
+                if (!has_slash or trimmed.len < repo_name.len) {
+                    pos = start + end;
                     continue;
-                };
-                if (own_repo) |repo_name| {
-                    // Only check archive URLs whose preceding path segment matches this repo.
-                    const before = line[0..at];
-                    const has_slash = std.mem.endsWith(u8, before, "/");
-                    const trimmed = if (has_slash) before[0 .. before.len - 1] else before;
-                    if (!has_slash or trimmed.len < repo_name.len) {
-                        pos = start + end;
-                        continue;
-                    }
-                    const seg_start = trimmed.len - repo_name.len;
-                    const seg = trimmed[seg_start..];
-                    const boundary_ok = seg_start == 0 or trimmed[seg_start - 1] == '/';
-                    if (!boundary_ok or !std.ascii.eqlIgnoreCase(seg, repo_name)) {
-                        pos = start + end;
-                        continue;
-                    }
+                }
+                const seg_start = trimmed.len - repo_name.len;
+                const seg = trimmed[seg_start..];
+                const boundary_ok = seg_start == 0 or trimmed[seg_start - 1] == '/';
+                if (!boundary_ok or !std.ascii.eqlIgnoreCase(seg, repo_name)) {
+                    pos = start + end;
+                    continue;
                 }
                 const ver = line[start .. start + end];
                 if (ver.len > 0) {
@@ -910,7 +911,7 @@ test "stale release tags in README are reported against build.zig.zon" {
     const arena = arena_state.allocator();
     const files = [_]File{ .{ .path = "build.zig" }, .{ .path = "build.zig.zon" }, .{ .path = "README.md" } };
 
-    var bad: Checker = try .init(arena, &files, .{ .has_oss = false });
+    var bad: Checker = try .init(arena, &files, .{ .has_oss = false, .origin_slug = "org/app" });
     try bad.checkFile("README.md", "fetch https://github.com/org/app/archive/refs/tags/v0.1.0.tar.gz\n");
     try bad.checkFile("build.zig.zon", ".{ .name = .app, .version = \"0.2.0\", .minimum_zig_version = \"0.17.1\" }\n");
     try bad.finish();
@@ -918,23 +919,31 @@ test "stale release tags in README are reported against build.zig.zon" {
     try testing.expectEqual(.stale_release_tag, bad.findings.items[0].rule);
     try testing.expectEqual(@as(?usize, 1), bad.findings.items[0].line);
 
-    var good: Checker = try .init(arena, &files, .{ .has_oss = false });
+    var good: Checker = try .init(arena, &files, .{ .has_oss = false, .origin_slug = "org/app" });
     try good.checkFile("build.zig.zon", ".{ .name = .app, .version = \"0.2.0\", .minimum_zig_version = \"0.17.1\" }\n");
     try good.checkFile("README.md", "fetch https://github.com/org/app/archive/refs/tags/v0.2.0.tar.gz\n");
     try good.finish();
     try testing.expectEqual(0, good.findings.items.len);
 
+    var no_origin: Checker = try .init(arena, &files, .{ .has_oss = false });
+    try no_origin.checkFile("build.zig.zon", ".{ .name = .app, .version = \"0.2.0\", .minimum_zig_version = \"0.17.1\" }\n");
+    try no_origin.checkFile("README.md", "fetch https://github.com/org/dep/archive/refs/tags/v9.9.9.tar.gz\n");
+    try no_origin.finish();
+    try testing.expectEqual(0, no_origin.findings.items.len);
+
     var scoped: Checker = try .init(arena, &files, .{ .has_oss = false, .origin_slug = "NewOrg/app" });
     try scoped.checkFile("build.zig.zon", ".{ .name = .app, .version = \"0.2.0\", .minimum_zig_version = \"0.17.1\" }\n");
     try scoped.checkFile("README.md",
         \\fetch https://github.com/NewOrg/dep/archive/refs/tags/v9.9.9.tar.gz
-        \\fetch https://github.com/NewOrg/app/archive/refs/tags/v0.1.0.tar.gz
+        \\fetch https://github.com/NewOrg/app/archive/refs/tags/v0.1.0.zip https://github.com/NewOrg/app/archive/refs/tags/v0.1.1.tar.gz
         \\
     );
     try scoped.finish();
-    try testing.expectEqual(1, scoped.findings.items.len);
+    try testing.expectEqual(2, scoped.findings.items.len);
     try testing.expectEqual(.stale_release_tag, scoped.findings.items[0].rule);
     try testing.expectEqual(@as(?usize, 2), scoped.findings.items[0].line);
+    try testing.expectEqual(.stale_release_tag, scoped.findings.items[1].rule);
+    try testing.expectEqual(@as(?usize, 2), scoped.findings.items[1].line);
 }
 
 test "stale GitHub owner URLs are reported without matching sibling repos" {
