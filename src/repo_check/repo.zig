@@ -206,10 +206,13 @@ fn originSlug(gpa: Allocator, io: Io, arena: Allocator, settings: *const Setting
 }
 
 pub fn parseGitHubSlug(url: []const u8) ?[]const u8 {
-    const after_host = if (std.ascii.findIgnoreCasePos(url, 0, "github.com/")) |at|
-        url[at + "github.com/".len ..]
-    else if (std.ascii.findIgnoreCasePos(url, 0, "github.com:")) |at|
-        url[at + "github.com:".len ..]
+    // Strip scheme (`https://`, `ssh://`, etc.) and optional userinfo (`git@`) so the host matches exactly.
+    const rest = if (std.mem.find(u8, url, "://")) |at| url[at + 3 ..] else url;
+    const host_and_path = if (std.mem.findScalar(u8, rest, '@')) |at| rest[at + 1 ..] else rest;
+    const after_host = if (std.ascii.startsWithIgnoreCase(host_and_path, "github.com/"))
+        host_and_path["github.com/".len..]
+    else if (std.ascii.startsWithIgnoreCase(host_and_path, "github.com:"))
+        host_and_path["github.com:".len..]
     else
         return null;
     const trimmed = std.mem.trimEnd(u8, after_host, "/");
@@ -361,5 +364,7 @@ test "parseGitHubSlug handles https and ssh remotes" {
     try testing.expectEqualStrings("BnCStudios/jig", parseGitHubSlug("https://github.com/BnCStudios/jig/").?);
     try testing.expectEqualStrings("BnCStudios/jig", parseGitHubSlug("git@github.com:BnCStudios/jig.git").?);
     try testing.expectEqualStrings("BnCStudios/jig", parseGitHubSlug("ssh://git@github.com/BnCStudios/jig").?);
+    try testing.expectEqual(null, parseGitHubSlug("https://notgithub.com/BnCStudios/jig.git"));
+    try testing.expectEqual(null, parseGitHubSlug("https://example.com/github.com/org/repo.git"));
     try testing.expectEqual(null, parseGitHubSlug("https://example.com/org/repo.git"));
 }
