@@ -70,6 +70,21 @@ pub fn checkRepo(gpa: Allocator, io: Io, arena: Allocator, settings: *const Sett
     if (options.origin_slug == null) {
         if (originSlug(gpa, io, arena, settings, top)) |slug| options.origin_slug = slug;
     }
+    var added_map: std.StringHashMapUnmanaged([]const rules.LineRange) = .empty;
+    if (options.earned_comments == .added) {
+        var sink: Io.Writer.Discarding = .init(&.{});
+        const diff_args: []const []const u8 = if (settings.is_staged)
+            &.{ "diff", "--cached", "--unified=0", "--no-color", "--no-renames" }
+        else
+            &.{ "diff", "HEAD", "--unified=0", "--no-color", "--no-renames" };
+        if (git(gpa, io, arena, settings, top, diff_args, &sink.writer)) |diff_out| {
+            added_map = try parseAddedLines(arena, diff_out);
+            options.added_lines = &added_map;
+        } else |_| {
+            // Initial commit (no HEAD yet): check all tracked lines.
+            options.earned_comments = .all;
+        }
+    }
     var checker: rules.Checker = try .init(arena, files, options);
     try checker.checkPaths();
     for (tracked) |entry| {
@@ -203,6 +218,47 @@ fn originSlug(gpa: Allocator, io: Io, arena: Allocator, settings: *const Setting
     const out = git(gpa, io, arena, settings, dir, &.{ "remote", "get-url", "origin" }, &sink.writer) catch return null;
     const url = std.mem.trim(u8, out, " \t\r\n");
     return parseGitHubSlug(url);
+}
+
+/// Parses `git diff --unified=0` output into added line ranges per repo-relative path.
+pub fn parseAddedLines(arena: Allocator, diff: []const u8) Allocator.Error!std.StringHashMapUnmanaged([]const rules.LineRange) {
+    var lists: std.StringHashMapUnmanaged(std.ArrayList(rules.LineRange)) = .empty;
+    var current_path: ?[]const u8 = null;
+    var lines = std.mem.splitScalar(u8, diff, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (std.mem.startsWith(u8, line, "+++ ")) {
+            const target = line[4..];
+            if (std.mem.eql(u8, target, "/dev/null")) {
+                current_path = null;
+            } else {
+                current_path = std.mem.cutPrefix(u8, target, "b/") orelse target;
+            }
+            continue;
+        }
+        if (!std.mem.startsWith(u8, line, "@@ ")) continue;
+        const path = current_path orelse continue;
+        const plus = std.mem.findScalar(u8, line, '+') orelse continue;
+        const rest = line[plus + 1 ..];
+        const end_num = std.mem.findAny(u8, rest, " ,@") orelse rest.len;
+        const start = std.fmt.parseInt(usize, rest[0..end_num], 10) catch continue;
+        var count: usize = 1;
+        if (end_num < rest.len and rest[end_num] == ',') {
+            const count_rest = rest[end_num + 1 ..];
+            const end_count = std.mem.findAny(u8, count_rest, " @") orelse count_rest.len;
+            count = std.fmt.parseInt(usize, count_rest[0..end_count], 10) catch 1;
+        }
+        if (count == 0) continue;
+        const gop = try lists.getOrPut(arena, path);
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        try gop.value_ptr.append(arena, .{ .start = start, .end = start + count - 1 });
+    }
+    var result: std.StringHashMapUnmanaged([]const rules.LineRange) = .empty;
+    var it = lists.iterator();
+    while (it.next()) |entry| {
+        try result.put(arena, entry.key_ptr.*, entry.value_ptr.items);
+    }
+    return result;
 }
 
 pub fn parseGitHubSlug(url: []const u8) ?[]const u8 {
@@ -367,4 +423,28 @@ test "parseGitHubSlug handles https and ssh remotes" {
     try testing.expectEqual(null, parseGitHubSlug("https://notgithub.com/BnCStudios/jig.git"));
     try testing.expectEqual(null, parseGitHubSlug("https://example.com/github.com/org/repo.git"));
     try testing.expectEqual(null, parseGitHubSlug("https://example.com/org/repo.git"));
+}
+
+test "parseAddedLines extracts hunk ranges and skips deletions" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const diff =
+        \\diff --git a/src/a.zig b/src/a.zig
+        \\--- a/src/a.zig
+        \\+++ b/src/a.zig
+        \\@@ -1,2 +1,0 @@
+        \\@@ -5,0 +6 @@
+        \\@@ -10 +11,3 @@
+        \\diff --git a/src/gone.zig b/src/gone.zig
+        \\+++ /dev/null
+        \\@@ -1,3 +0,0 @@
+        \\
+    ;
+    const map = try parseAddedLines(arena, diff);
+    const a_ranges = map.get("src/a.zig").?;
+    try testing.expectEqual(2, a_ranges.len);
+    try testing.expectEqual(rules.LineRange{ .start = 6, .end = 6 }, a_ranges[0]);
+    try testing.expectEqual(rules.LineRange{ .start = 11, .end = 13 }, a_ranges[1]);
+    try testing.expectEqual(null, map.get("src/gone.zig"));
 }

@@ -37,6 +37,8 @@ const usage =
     \\  --skip-zig           leave out the checks for a repo with a build.zig
     \\  --check-zig-fmt      also run zig fmt --check there
     \\  --zig ZIG            the compiler for that (default: zig)
+    \\  --earned-comments    reject non-doc/non-directive/untagged comments in code files
+    \\  --earned-comments-added  same check, scoped to added lines in git diff
     \\
     \\  --format text|json   output format (default: text)
     \\  --help               show this message
@@ -74,7 +76,11 @@ const Arguments = struct {
                 flag[1].* = flag[2];
                 continue :next;
             };
-            if (std.mem.eql(u8, arg, "--max-readme-bytes")) {
+            if (std.mem.eql(u8, arg, "--earned-comments")) {
+                self.options.earned_comments = .all;
+            } else if (std.mem.eql(u8, arg, "--earned-comments-added")) {
+                self.options.earned_comments = .added;
+            } else if (std.mem.eql(u8, arg, "--max-readme-bytes")) {
                 self.options.max_readme_bytes = try number(args, &index);
             } else if (std.mem.eql(u8, arg, "--max-agents-bytes")) {
                 self.options.max_agents_bytes = try number(args, &index);

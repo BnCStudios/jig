@@ -83,6 +83,8 @@ pub const RepoCheckOptions = struct {
     denylist: ?[]const u8 = null,
     /// Never print a term of `denylist`, nor a line that has one.
     value_blind: bool = true,
+    /// Enforce earned-comments rule (`.off`, `.added`, or `.all`).
+    earned_comments: enum { off, added, all } = .off,
 };
 
 /// Adds a `repo-check` step to a project that depends on jig. It checks the files
@@ -109,6 +111,11 @@ fn addRepoCheckStep(b: *std.Build, cli: *std.Build.Step.Compile, options: RepoCh
     if (options.denylist) |path| {
         run.addArgs(&.{ "--denylist", path });
         if (options.value_blind) run.addArg("--value-blind");
+    }
+    switch (options.earned_comments) {
+        .off => {},
+        .added => run.addArg("--earned-comments-added"),
+        .all => run.addArg("--earned-comments"),
     }
     b.step(options.step_name, "Check the tracked files by rules for any language").dependOn(&run.step);
     return run;

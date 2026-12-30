@@ -24,6 +24,13 @@ pub const File = struct {
     mode: Mode = .regular,
 };
 
+pub const EarnedComments = enum { off, added, all };
+
+pub const LineRange = struct {
+    start: usize,
+    end: usize,
+};
+
 pub const Options = struct {
     has_oss: bool = true,
     allow_docs: bool = false,
@@ -37,6 +44,10 @@ pub const Options = struct {
     is_value_blind: bool = false,
     /// GitHub `owner/repo` slug of `origin` for checking stale owner URLs.
     origin_slug: ?[]const u8 = null,
+    /// Enforce the earned-comments rule (`.off`, `.added`, or `.all`).
+    earned_comments: EarnedComments = .off,
+    /// Added line ranges per repo-relative path, used when `earned_comments == .added`.
+    added_lines: ?*const std.StringHashMapUnmanaged([]const LineRange) = null,
 };
 
 pub const Rule = enum {
@@ -49,7 +60,7 @@ pub const Rule = enum {
     agents_size,
     dash,
     workaround,
-    review_comment,
+    unearned_comment,
     zig_version,
     zig_fmt,
     denylist,
@@ -311,16 +322,38 @@ pub const Checker = struct {
     fn checkWorkarounds(self: *Checker, path: []const u8, text: []const u8) Allocator.Error!void {
         const syntax = Syntax.of(path) orelse return;
         const is_zig = std.mem.endsWith(u8, path, ".zig");
-        const check_review = isCodePath(path);
+        const enforce_earned = isCodePath(path) and self.options.earned_comments != .off;
+        const added_ranges: ?[]const LineRange = if (self.options.earned_comments == .added)
+            if (self.options.added_lines) |map| map.get(path) else null
+        else
+            null;
         var state: Syntax.State = .code;
+        var in_earned_line_run = false;
+        var in_earned_block = false;
+        var module_doc_lines: usize = 0;
         var lines: Lines = .init(text);
         while (lines.next()) |line| {
-            if (is_zig and std.mem.startsWith(u8, std.mem.trimStart(u8, line, " \t"), "\\\\")) continue;
-            const flags = syntax.scanComment(line, &state);
+            const trimmed = std.mem.trimStart(u8, line, " \t");
+            if (is_zig and std.mem.startsWith(u8, trimmed, "\\\\")) {
+                in_earned_line_run = false;
+                continue;
+            }
+            if (is_zig and std.mem.startsWith(u8, trimmed, "//!")) {
+                module_doc_lines += 1;
+                if (enforce_earned and module_doc_lines > 12 and lineInRanges(lines.number, added_ranges, self.options.earned_comments)) {
+                    try self.add(.unearned_comment, path, lines.number, "file-top //! header exceeds 12 lines", .{});
+                }
+                in_earned_line_run = false;
+                continue;
+            }
+            const was_in_block = state == .block;
+            const flags = syntax.scanComment(line, &state, lines.number, &in_earned_block, &in_earned_line_run);
+            if (!was_in_block and !flags.saw_line_comment) in_earned_line_run = false;
             if (flags.workaround)
                 try self.add(.workaround, path, lines.number, "comment announces a workaround; fix the cause", .{});
-            if (check_review and flags.review_comment)
-                try self.add(.review_comment, path, lines.number, "comment cites a review bot or comment ID; describe the behavior instead", .{});
+            if (enforce_earned and flags.unearned_comment and lineInRanges(lines.number, added_ranges, self.options.earned_comments)) {
+                try self.add(.unearned_comment, path, lines.number, "comment is not machine-consumed or tagged (SAFETY:/INVARIANT:/WIRE:/ABI:/SECURITY:); remove narration or tag the invariant", .{});
+            }
         }
     }
 
@@ -638,20 +671,23 @@ const Syntax = struct {
 
     const Flags = struct {
         workaround: bool = false,
-        review_comment: bool = false,
+        unearned_comment: bool = false,
+        saw_line_comment: bool = false,
 
         fn merge(a: Flags, b: Flags) Flags {
             return .{
                 .workaround = a.workaround or b.workaround,
-                .review_comment = a.review_comment or b.review_comment,
+                .unearned_comment = a.unearned_comment or b.unearned_comment,
+                .saw_line_comment = a.saw_line_comment or b.saw_line_comment,
             };
         }
     };
 
-    /// Checks comments in `line` for workaround phrases and review-bot citations.
-    fn scanComment(self: *const Syntax, line: []const u8, state: *State) Flags {
+    /// Checks comments in `line` for workaround phrases and un-earned comments.
+    fn scanComment(self: *const Syntax, line: []const u8, state: *State, line_num: usize, in_earned_block: *bool, in_earned_line_run: *bool) Flags {
         var i: usize = 0;
         var flags: Flags = .{};
+        const only_comment_prefix = std.mem.trimStart(u8, line, " \t");
         const open_until: ?[]const u8 = switch (state.*) {
             .code => null,
             .block => self.block.?.close,
@@ -661,19 +697,33 @@ const Syntax = struct {
             const end = std.mem.find(u8, line, close);
             if (state.* == .block) {
                 const body = line[0 .. end orelse line.len];
-                flags = flags.merge(.{ .workaround = startsWithPhrase(body), .review_comment = isReviewCitation(body) });
+                flags = flags.merge(.{
+                    .workaround = startsWithPhrase(body),
+                    .unearned_comment = !in_earned_block.* and !isEarnedTag(body) and !isDirective(body),
+                });
             }
-            i = (end orelse return flags) + close.len;
+            if (end == null) return flags;
+            i = end.? + close.len;
             state.* = .code;
+            in_earned_block.* = false;
         }
         next: while (i < line.len) {
             const rest = line[i..];
             if (self.block) |block| if (std.mem.startsWith(u8, rest, block.open)) {
+                const is_doc_block = std.mem.startsWith(u8, rest, "/**") and !std.mem.startsWith(u8, rest, "/***");
                 const body = rest[block.open.len..];
                 const end = std.mem.find(u8, body, block.close);
                 const slice = body[0 .. end orelse body.len];
-                flags = flags.merge(.{ .workaround = startsWithPhrase(slice), .review_comment = isReviewCitation(slice) });
-                if (end == null) state.* = .block;
+                const earned_block = is_doc_block or isEarnedTag(slice);
+                const earned = earned_block or isDirective(slice);
+                if (end == null) {
+                    state.* = .block;
+                    in_earned_block.* = earned_block;
+                }
+                flags = flags.merge(.{
+                    .workaround = startsWithPhrase(slice),
+                    .unearned_comment = !earned,
+                });
                 i += block.open.len + (end orelse return flags) + block.close.len;
                 continue;
             };
@@ -686,7 +736,22 @@ const Syntax = struct {
             for (self.line) |marker| {
                 if (std.mem.startsWith(u8, rest, marker) and isMarkerAllowed(marker[0], if (i == 0) ' ' else line[i - 1])) {
                     const body = rest[marker.len..];
-                    return flags.merge(.{ .workaround = startsWithPhrase(body), .review_comment = isReviewCitation(body) });
+                    const is_full_line = std.mem.startsWith(u8, only_comment_prefix, marker);
+                    const is_shebang = line_num == 1 and marker[0] == '#' and std.mem.startsWith(u8, rest, "#!");
+                    const is_zig_doc = std.mem.eql(u8, marker, "//") and std.mem.startsWith(u8, rest, "///") and !std.mem.startsWith(u8, rest, "////");
+                    const is_tag = isEarnedTag(body);
+                    const is_dir = isDirective(body);
+                    const allowed = is_shebang or is_zig_doc or is_tag or is_dir or (is_full_line and in_earned_line_run.*);
+                    if (is_full_line) {
+                        flags.saw_line_comment = true;
+                        in_earned_line_run.* = is_tag or (in_earned_line_run.* and !is_zig_doc and !is_dir);
+                    } else {
+                        in_earned_line_run.* = false;
+                    }
+                    return flags.merge(.{
+                        .workaround = startsWithPhrase(body),
+                        .unearned_comment = !allowed,
+                    });
                 }
             }
             i += switch (line[i]) {
@@ -982,55 +1047,104 @@ fn isCodePath(path: []const u8) bool {
     return false;
 }
 
-/// True when comment text cites a review bot handle or a review comment ID.
-fn isReviewCitation(comment: []const u8) bool {
-    if (std.ascii.findIgnoreCasePos(comment, 0, "[bot]") != null) return true;
-    if (std.ascii.findIgnoreCasePos(comment, 0, "coderabbit") != null) return true;
-    if (std.ascii.findIgnoreCasePos(comment, 0, "#discussion_r") != null) return true;
-    if (std.ascii.findIgnoreCasePos(comment, 0, "#pullrequestreview-") != null) return true;
-    if (std.ascii.findIgnoreCasePos(comment, 0, "#issuecomment-") != null) return true;
-    const has_context =
-        std.ascii.findIgnoreCasePos(comment, 0, "regression") != null or
-        std.ascii.findIgnoreCasePos(comment, 0, "review") != null or
-        std.ascii.findIgnoreCasePos(comment, 0, "for ") != null;
-    if (!has_context) return false;
-    var pos: usize = 0;
-    while (std.mem.findScalarPos(u8, comment, pos, '#')) |hash| {
-        pos = hash + 1;
-        if (hash > 0 and !std.ascii.isWhitespace(comment[hash - 1])) continue;
-        var end = pos;
-        while (end < comment.len and std.ascii.isDigit(comment[end])) : (end += 1) {}
-        // GitHub comment IDs are 9+ digits, avoiding 6- and 8-digit RGBA hex colors like `#11223344`.
-        if (end - pos < 9) continue;
-        if (end < comment.len and std.ascii.isHex(comment[end])) continue;
-        return true;
+fn lineInRanges(line: usize, ranges: ?[]const LineRange, mode: EarnedComments) bool {
+    if (mode == .all) return true;
+    const list = ranges orelse return false;
+    for (list) |r| {
+        if (line >= r.start and line <= r.end) return true;
     }
     return false;
 }
 
-test "review bot and comment ID citations are rejected in code comments" {
+/// True when comment text starts with an earned contract/proof tag.
+fn isEarnedTag(raw: []const u8) bool {
+    const text = std.mem.trimStart(u8, raw, " \t*");
+    const tags = [_][]const u8{ "SAFETY:", "INVARIANT:", "WIRE:", "ABI:", "SECURITY:" };
+    for (tags) |tag| {
+        if (std.ascii.startsWithIgnoreCase(text, tag)) return true;
+    }
+    return false;
+}
+
+/// True when comment text contains a single-line tool directive.
+fn isDirective(raw: []const u8) bool {
+    const text = std.mem.trimStart(u8, raw, " \t*");
+    const directives = [_][]const u8{
+        "zig fmt:",   "spdx-license-identifier:", "eslint-",         "prettier-ignore",
+        "noqa",       "type: ignore",             "pyright:",        "mypy:",
+        "fmt:",       "clang-format",             "nolint",          "@ts-",
+        "v8 ignore",  "c8 ignore",                "istanbul ignore", "pragma",
+        "shellcheck",
+    };
+    for (directives) |dir| {
+        if (std.ascii.findIgnoreCasePos(text, 0, dir) != null) return true;
+    }
+    return false;
+}
+
+test "earned comments mode allows doc/directives/tags and rejects narration" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const files = [_]File{.{ .path = "tests/sample.mjs" }};
-    var checker: Checker = try .init(arena, &files, .{ .has_oss = false });
-    try checker.checkFile("tests/sample.mjs",
-        \\// Regression tests for some-reviewer[bot] #1234567890:
+    const files = [_]File{.{ .path = "src/sample.zig" }};
+    var checker: Checker = try .init(arena, &files, .{ .has_oss = false, .earned_comments = .all });
+    try checker.checkFile("src/sample.zig",
+        \\//! Module header line 1.
+        \\/// Public doc comment.
+        \\// zig fmt: off
+        \\// SAFETY: aliasing proof
+        \\// continues the proof on the next line.
+        \\// INVARIANT: count <= cap
+        \\// WIRE: little-endian u32
+        \\// ABI: returns 0 on success
+        \\// SECURITY: reject NUL bytes
+        \\const s = "// not a comment";
         \\// Regression tests for CodeRabbit #6189675825:
-        \\// Regression tests for reviewer #9876543210:
-        \\// Review: https://github.com/org/repo/pull/42#discussion_r1234567890
-        \\const color = "#11223344";
-        \\// Regression test for #11223344 parsing
-        \\// GLB buffer validation
-        \\// Color literal #112233aa in a comment
+        \\// increment counter
+        \\// oldCall();
         \\
     );
-    try testing.expectEqual(4, checker.findings.items.len);
-    try testing.expectEqual(.review_comment, checker.findings.items[0].rule);
-    try testing.expectEqual(@as(?usize, 1), checker.findings.items[0].line);
-    try testing.expectEqual(@as(?usize, 2), checker.findings.items[1].line);
-    try testing.expectEqual(@as(?usize, 3), checker.findings.items[2].line);
-    try testing.expectEqual(@as(?usize, 4), checker.findings.items[3].line);
+    try testing.expectEqual(3, checker.findings.items.len);
+    try testing.expectEqual(.unearned_comment, checker.findings.items[0].rule);
+    try testing.expectEqual(@as(?usize, 11), checker.findings.items[0].line);
+    try testing.expectEqual(@as(?usize, 12), checker.findings.items[1].line);
+    try testing.expectEqual(@as(?usize, 13), checker.findings.items[2].line);
+
+    var js_checker: Checker = try .init(arena, &.{.{ .path = "tests/sample.mjs" }}, .{ .has_oss = false, .earned_comments = .all });
+    try js_checker.checkFile("tests/sample.mjs",
+        \\/** JSDoc comment. */
+        \\// eslint-disable-next-line no-unused-vars
+        \\// Regression tests for reviewer[bot] #1234567890:
+        \\
+    );
+    try testing.expectEqual(1, js_checker.findings.items.len);
+    try testing.expectEqual(.unearned_comment, js_checker.findings.items[0].rule);
+    try testing.expectEqual(@as(?usize, 3), js_checker.findings.items[0].line);
+}
+
+test "earned comments added mode only reports lines in added_lines" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var map: std.StringHashMapUnmanaged([]const LineRange) = .empty;
+    const ranges = [_]LineRange{.{ .start = 3, .end = 3 }};
+    try map.put(arena, "src/sample.zig", &ranges);
+
+    const files = [_]File{.{ .path = "src/sample.zig" }};
+    var checker: Checker = try .init(arena, &files, .{
+        .has_oss = false,
+        .earned_comments = .added,
+        .added_lines = &map,
+    });
+    try checker.checkFile("src/sample.zig",
+        \\// legacy narration
+        \\const x = 1;
+        \\// newly added narration
+        \\
+    );
+    try testing.expectEqual(1, checker.findings.items.len);
+    try testing.expectEqual(.unearned_comment, checker.findings.items[0].rule);
+    try testing.expectEqual(@as(?usize, 3), checker.findings.items[0].line);
 }
 
 test "stale GitHub owner URLs are reported without matching sibling repos" {
