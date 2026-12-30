@@ -74,9 +74,9 @@ pub fn checkRepo(gpa: Allocator, io: Io, arena: Allocator, settings: *const Sett
     if (options.earned_comments == .added) {
         var sink: Io.Writer.Discarding = .init(&.{});
         const diff_args: []const []const u8 = if (settings.is_staged)
-            &.{ "diff", "--cached", "--unified=0", "--no-color", "--no-renames" }
+            &.{ "-c", "core.quotepath=false", "diff", "--cached", "--unified=0", "--no-color", "--no-renames" }
         else
-            &.{ "diff", "HEAD", "--unified=0", "--no-color", "--no-renames" };
+            &.{ "-c", "core.quotepath=false", "diff", "HEAD", "--unified=0", "--no-color", "--no-renames" };
         if (git(gpa, io, arena, settings, top, diff_args, &sink.writer)) |diff_out| {
             added_map = try parseAddedLines(arena, diff_out);
             options.added_lines = &added_map;
@@ -224,11 +224,24 @@ fn originSlug(gpa: Allocator, io: Io, arena: Allocator, settings: *const Setting
 pub fn parseAddedLines(arena: Allocator, diff: []const u8) Allocator.Error!std.StringHashMapUnmanaged([]const rules.LineRange) {
     var lists: std.StringHashMapUnmanaged(std.ArrayList(rules.LineRange)) = .empty;
     var current_path: ?[]const u8 = null;
+    var in_hunk = false;
     var lines = std.mem.splitScalar(u8, diff, '\n');
     while (lines.next()) |raw| {
         const line = std.mem.trimEnd(u8, raw, "\r");
+        if (std.mem.startsWith(u8, line, "diff --git ")) {
+            in_hunk = false;
+            current_path = null;
+            continue;
+        }
+        if (in_hunk) {
+            if (std.mem.startsWith(u8, line, "@@ ")) {
+                // Fall through to parse the next hunk header.
+            } else {
+                continue;
+            }
+        }
         if (std.mem.startsWith(u8, line, "+++ ")) {
-            const target = line[4..];
+            const target = unquoteGitPath(arena, line[4..]) catch line[4..];
             if (std.mem.eql(u8, target, "/dev/null")) {
                 current_path = null;
             } else {
@@ -237,6 +250,7 @@ pub fn parseAddedLines(arena: Allocator, diff: []const u8) Allocator.Error!std.S
             continue;
         }
         if (!std.mem.startsWith(u8, line, "@@ ")) continue;
+        in_hunk = true;
         const path = current_path orelse continue;
         const plus = std.mem.findScalar(u8, line, '+') orelse continue;
         const rest = line[plus + 1 ..];
@@ -259,6 +273,41 @@ pub fn parseAddedLines(arena: Allocator, diff: []const u8) Allocator.Error!std.S
         try result.put(arena, entry.key_ptr.*, entry.value_ptr.items);
     }
     return result;
+}
+
+fn unquoteGitPath(arena: Allocator, raw: []const u8) Allocator.Error![]const u8 {
+    if (raw.len < 2 or raw[0] != '"' or raw[raw.len - 1] != '"') return raw;
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 1;
+    const end = raw.len - 1;
+    while (i < end) : (i += 1) {
+        if (raw[i] != '\\' or i + 1 >= end) {
+            try out.append(arena, raw[i]);
+            continue;
+        }
+        i += 1;
+        switch (raw[i]) {
+            '\\' => try out.append(arena, '\\'),
+            '"' => try out.append(arena, '"'),
+            't' => try out.append(arena, '\t'),
+            'n' => try out.append(arena, '\n'),
+            'r' => try out.append(arena, '\r'),
+            '0'...'7' => {
+                if (i + 2 < end) {
+                    const val = std.fmt.parseInt(u8, raw[i .. i + 3], 8) catch {
+                        try out.append(arena, raw[i]);
+                        continue;
+                    };
+                    try out.append(arena, val);
+                    i += 2;
+                } else {
+                    try out.append(arena, raw[i]);
+                }
+            },
+            else => try out.append(arena, raw[i]),
+        }
+    }
+    return out.items;
 }
 
 pub fn parseGitHubSlug(url: []const u8) ?[]const u8 {
@@ -435,7 +484,11 @@ test "parseAddedLines extracts hunk ranges and skips deletions" {
         \\+++ b/src/a.zig
         \\@@ -1,2 +1,0 @@
         \\@@ -5,0 +6 @@
+        \\+++ counter;
         \\@@ -10 +11,3 @@
+        \\diff --git a/src/q.zig b/src/q.zig
+        \\+++ "b/src/\303\251.zig"
+        \\@@ -0,0 +1,2 @@
         \\diff --git a/src/gone.zig b/src/gone.zig
         \\+++ /dev/null
         \\@@ -1,3 +0,0 @@
@@ -446,5 +499,8 @@ test "parseAddedLines extracts hunk ranges and skips deletions" {
     try testing.expectEqual(2, a_ranges.len);
     try testing.expectEqual(rules.LineRange{ .start = 6, .end = 6 }, a_ranges[0]);
     try testing.expectEqual(rules.LineRange{ .start = 11, .end = 13 }, a_ranges[1]);
+    const q_ranges = map.get("src/\xc3\xa9.zig").?;
+    try testing.expectEqual(1, q_ranges.len);
+    try testing.expectEqual(rules.LineRange{ .start = 1, .end = 2 }, q_ranges[0]);
     try testing.expectEqual(null, map.get("src/gone.zig"));
 }

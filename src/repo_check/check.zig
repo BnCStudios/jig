@@ -330,22 +330,29 @@ pub const Checker = struct {
         var state: Syntax.State = .code;
         var in_earned_line_run = false;
         var in_earned_block = false;
+        var in_file_header = true;
         var module_doc_lines: usize = 0;
         var lines: Lines = .init(text);
         while (lines.next()) |line| {
             const trimmed = std.mem.trimStart(u8, line, " \t");
             if (is_zig and std.mem.startsWith(u8, trimmed, "\\\\")) {
+                in_file_header = false;
                 in_earned_line_run = false;
                 continue;
             }
             if (is_zig and std.mem.startsWith(u8, trimmed, "//!")) {
-                module_doc_lines += 1;
-                if (enforce_earned and module_doc_lines > 12 and lineInRanges(lines.number, added_ranges, self.options.earned_comments)) {
-                    try self.add(.unearned_comment, path, lines.number, "file-top //! header exceeds 12 lines", .{});
+                if (Syntax.startsWithPhrase(trimmed[3..]))
+                    try self.add(.workaround, path, lines.number, "comment announces a workaround; fix the cause", .{});
+                if (in_file_header) {
+                    module_doc_lines += 1;
+                    if (enforce_earned and module_doc_lines > 12 and lineInRanges(lines.number, added_ranges, self.options.earned_comments)) {
+                        try self.add(.unearned_comment, path, lines.number, "file-top //! header exceeds 12 lines", .{});
+                    }
                 }
                 in_earned_line_run = false;
                 continue;
             }
+            if (trimmed.len > 0) in_file_header = false;
             const was_in_block = state == .block;
             const flags = syntax.scanComment(line, &state, lines.number, &in_earned_block, &in_earned_line_run);
             if (!was_in_block and !flags.saw_line_comment) in_earned_line_run = false;
@@ -1145,6 +1152,36 @@ test "earned comments added mode only reports lines in added_lines" {
     try testing.expectEqual(1, checker.findings.items.len);
     try testing.expectEqual(.unearned_comment, checker.findings.items[0].rule);
     try testing.expectEqual(@as(?usize, 3), checker.findings.items[0].line);
+}
+
+test "module doc workaround check and file-top 12-line header cap" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const files = [_]File{.{ .path = "src/sample.zig" }};
+    var checker: Checker = try .init(arena, &files, .{ .has_oss = false, .earned_comments = .all });
+    try checker.checkFile("src/sample.zig",
+        \\//! 1
+        \\//! 2
+        \\//! 3
+        \\//! 4
+        \\//! 5
+        \\//! 6
+        \\//! 7
+        \\//! 8
+        \\//! 9
+        \\//! 10
+        \\//! 11
+        \\//! 12
+        \\pub const S = struct {
+        \\    //! container doc line is not part of file-top header
+        \\    //! workaround: still caught
+        \\};
+        \\
+    );
+    try testing.expectEqual(1, checker.findings.items.len);
+    try testing.expectEqual(.workaround, checker.findings.items[0].rule);
+    try testing.expectEqual(@as(?usize, 15), checker.findings.items[0].line);
 }
 
 test "stale GitHub owner URLs are reported without matching sibling repos" {
