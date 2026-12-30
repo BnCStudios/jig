@@ -15,8 +15,8 @@ const usage =
     \\usage: repo-check [options] [DIR]
     \\
     \\Checks the files that git tracks in the repo around DIR (default: .): line ends,
-    \\hooks, files that every public repo needs, sizes, links, dashes and comments that
-    \\announce a workaround. It works for any language.
+    \\hooks, files that every public repo needs, sizes, links, dashes, workaround
+    \\comments, and earned comments. It works for any language.
     \\
     \\Names and modes come from the index, and contents from the working tree. So by
     \\default, text that is staged but no longer in the working tree is NOT seen. Use
@@ -37,6 +37,8 @@ const usage =
     \\  --skip-zig           leave out the checks for a repo with a build.zig
     \\  --check-zig-fmt      also run zig fmt --check there
     \\  --zig ZIG            the compiler for that (default: zig)
+    \\  --earned-comments-added  only check added lines in git diff for earned comments
+    \\  --allow-unearned-comments  do not enforce the earned-comments rule
     \\
     \\  --format text|json   output format (default: text)
     \\  --help               show this message
@@ -74,7 +76,11 @@ const Arguments = struct {
                 flag[1].* = flag[2];
                 continue :next;
             };
-            if (std.mem.eql(u8, arg, "--max-readme-bytes")) {
+            if (std.mem.eql(u8, arg, "--earned-comments-added")) {
+                self.options.earned_comments = .added;
+            } else if (std.mem.eql(u8, arg, "--allow-unearned-comments")) {
+                self.options.earned_comments = .off;
+            } else if (std.mem.eql(u8, arg, "--max-readme-bytes")) {
                 self.options.max_readme_bytes = try number(args, &index);
             } else if (std.mem.eql(u8, arg, "--max-agents-bytes")) {
                 self.options.max_agents_bytes = try number(args, &index);

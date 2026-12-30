@@ -66,7 +66,26 @@ pub fn checkRepo(gpa: Allocator, io: Io, arena: Allocator, settings: *const Sett
 
     const files = try arena.alloc(rules.File, tracked.len);
     for (files, tracked) |*file, entry| file.* = entry.file;
-    var checker: rules.Checker = try .init(arena, files, settings.rules);
+    var options = settings.rules;
+    if (options.origin_slug == null) {
+        if (originSlug(gpa, io, arena, settings, top)) |slug| options.origin_slug = slug;
+    }
+    var added_map: std.StringHashMapUnmanaged([]const rules.LineRange) = .empty;
+    if (options.earned_comments == .added) {
+        var sink: Io.Writer.Discarding = .init(&.{});
+        const diff_args: []const []const u8 = if (settings.is_staged)
+            &.{ "-c", "core.quotepath=false", "diff", "--cached", "--unified=0", "--no-color", "--no-renames" }
+        else
+            &.{ "-c", "core.quotepath=false", "diff", "HEAD", "--unified=0", "--no-color", "--no-renames" };
+        if (git(gpa, io, arena, settings, top, diff_args, &sink.writer)) |diff_out| {
+            added_map = try parseAddedLines(arena, diff_out);
+            options.added_lines = &added_map;
+        } else |_| {
+            // Initial commit (no HEAD yet): check all tracked lines.
+            options.earned_comments = .all;
+        }
+    }
+    var checker: rules.Checker = try .init(arena, files, options);
     try checker.checkPaths();
     for (tracked) |entry| {
         if (entry.file.mode == .link or entry.file.mode == .submodule) continue;
@@ -84,6 +103,7 @@ pub fn checkRepo(gpa: Allocator, io: Io, arena: Allocator, settings: *const Sett
         defer gpa.free(bytes);
         try checker.checkFile(entry.file.path, bytes);
     }
+    try checker.finish();
     if (settings.fmt_zig) |zig| if (checker.hasZig()) {
         if (!settings.is_staged) {
             try checkFormat(gpa, io, arena, zig, top, &checker);
@@ -191,6 +211,121 @@ fn parseListing(arena: Allocator, listing: []const u8) ![]const Tracked {
         } });
     }
     return tracked.items;
+}
+
+fn originSlug(gpa: Allocator, io: Io, arena: Allocator, settings: *const Settings, dir: []const u8) ?[]const u8 {
+    var sink: Io.Writer.Discarding = .init(&.{});
+    const out = git(gpa, io, arena, settings, dir, &.{ "remote", "get-url", "origin" }, &sink.writer) catch return null;
+    const url = std.mem.trim(u8, out, " \t\r\n");
+    return parseGitHubSlug(url);
+}
+
+/// Parses `git diff --unified=0` output into added line ranges per repo-relative path.
+pub fn parseAddedLines(arena: Allocator, diff: []const u8) Allocator.Error!std.StringHashMapUnmanaged([]const rules.LineRange) {
+    var lists: std.StringHashMapUnmanaged(std.ArrayList(rules.LineRange)) = .empty;
+    var current_path: ?[]const u8 = null;
+    var in_hunk = false;
+    var lines = std.mem.splitScalar(u8, diff, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (std.mem.startsWith(u8, line, "diff --git ")) {
+            in_hunk = false;
+            current_path = null;
+            continue;
+        }
+        if (in_hunk) {
+            if (std.mem.startsWith(u8, line, "@@ ")) {
+                // Fall through to parse the next hunk header.
+            } else {
+                continue;
+            }
+        }
+        if (std.mem.startsWith(u8, line, "+++ ")) {
+            const target = unquoteGitPath(arena, line[4..]) catch line[4..];
+            if (std.mem.eql(u8, target, "/dev/null")) {
+                current_path = null;
+            } else {
+                current_path = std.mem.cutPrefix(u8, target, "b/") orelse target;
+            }
+            continue;
+        }
+        if (!std.mem.startsWith(u8, line, "@@ ")) continue;
+        in_hunk = true;
+        const path = current_path orelse continue;
+        const plus = std.mem.findScalar(u8, line, '+') orelse continue;
+        const rest = line[plus + 1 ..];
+        const end_num = std.mem.findAny(u8, rest, " ,@") orelse rest.len;
+        const start = std.fmt.parseInt(usize, rest[0..end_num], 10) catch continue;
+        var count: usize = 1;
+        if (end_num < rest.len and rest[end_num] == ',') {
+            const count_rest = rest[end_num + 1 ..];
+            const end_count = std.mem.findAny(u8, count_rest, " @") orelse count_rest.len;
+            count = std.fmt.parseInt(usize, count_rest[0..end_count], 10) catch 1;
+        }
+        if (count == 0) continue;
+        const gop = try lists.getOrPut(arena, path);
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        try gop.value_ptr.append(arena, .{ .start = start, .end = start + count - 1 });
+    }
+    var result: std.StringHashMapUnmanaged([]const rules.LineRange) = .empty;
+    var it = lists.iterator();
+    while (it.next()) |entry| {
+        try result.put(arena, entry.key_ptr.*, entry.value_ptr.items);
+    }
+    return result;
+}
+
+fn unquoteGitPath(arena: Allocator, raw: []const u8) Allocator.Error![]const u8 {
+    if (raw.len < 2 or raw[0] != '"' or raw[raw.len - 1] != '"') return raw;
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 1;
+    const end = raw.len - 1;
+    while (i < end) : (i += 1) {
+        if (raw[i] != '\\' or i + 1 >= end) {
+            try out.append(arena, raw[i]);
+            continue;
+        }
+        i += 1;
+        switch (raw[i]) {
+            '\\' => try out.append(arena, '\\'),
+            '"' => try out.append(arena, '"'),
+            't' => try out.append(arena, '\t'),
+            'n' => try out.append(arena, '\n'),
+            'r' => try out.append(arena, '\r'),
+            '0'...'7' => {
+                if (i + 2 < end) {
+                    const val = std.fmt.parseInt(u8, raw[i .. i + 3], 8) catch {
+                        try out.append(arena, raw[i]);
+                        continue;
+                    };
+                    try out.append(arena, val);
+                    i += 2;
+                } else {
+                    try out.append(arena, raw[i]);
+                }
+            },
+            else => try out.append(arena, raw[i]),
+        }
+    }
+    return out.items;
+}
+
+pub fn parseGitHubSlug(url: []const u8) ?[]const u8 {
+    // Strip scheme (`https://`, `ssh://`, etc.) and optional userinfo (`git@`) so the host matches exactly.
+    const rest = if (std.mem.find(u8, url, "://")) |at| url[at + 3 ..] else url;
+    const host_and_path = if (std.mem.findScalar(u8, rest, '@')) |at| rest[at + 1 ..] else rest;
+    const after_host = if (std.ascii.startsWithIgnoreCase(host_and_path, "github.com/"))
+        host_and_path["github.com/".len..]
+    else if (std.ascii.startsWithIgnoreCase(host_and_path, "github.com:"))
+        host_and_path["github.com:".len..]
+    else
+        return null;
+    const trimmed = std.mem.trimEnd(u8, after_host, "/");
+    const no_git = std.mem.cutSuffix(u8, trimmed, ".git") orelse trimmed;
+    const slash = std.mem.findScalar(u8, no_git, '/') orelse return null;
+    if (slash == 0 or slash + 1 >= no_git.len) return null;
+    if (std.mem.findScalarPos(u8, no_git, slash + 1, '/') != null) return null;
+    return no_git;
 }
 
 /// What `git` prints, allocated with `allocator`.
@@ -327,4 +462,45 @@ test "the listing of git is read, with each path once" {
         .{ .oid = "ee", .file = .{ .path = "f", .mode = .submodule } },
     }), tracked);
     try testing.expectError(error.UnexpectedGitOutput, parseListing(arena, "100644 aa 0 a"));
+}
+
+test "parseGitHubSlug handles https and ssh remotes" {
+    try testing.expectEqualStrings("BnCStudios/jig", parseGitHubSlug("https://github.com/BnCStudios/jig.git").?);
+    try testing.expectEqualStrings("BnCStudios/jig", parseGitHubSlug("https://github.com/BnCStudios/jig/").?);
+    try testing.expectEqualStrings("BnCStudios/jig", parseGitHubSlug("git@github.com:BnCStudios/jig.git").?);
+    try testing.expectEqualStrings("BnCStudios/jig", parseGitHubSlug("ssh://git@github.com/BnCStudios/jig").?);
+    try testing.expectEqual(null, parseGitHubSlug("https://notgithub.com/BnCStudios/jig.git"));
+    try testing.expectEqual(null, parseGitHubSlug("https://example.com/github.com/org/repo.git"));
+    try testing.expectEqual(null, parseGitHubSlug("https://example.com/org/repo.git"));
+}
+
+test "parseAddedLines extracts hunk ranges and skips deletions" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const diff =
+        \\diff --git a/src/a.zig b/src/a.zig
+        \\--- a/src/a.zig
+        \\+++ b/src/a.zig
+        \\@@ -1,2 +1,0 @@
+        \\@@ -5,0 +6 @@
+        \\+++ counter;
+        \\@@ -10 +11,3 @@
+        \\diff --git a/src/q.zig b/src/q.zig
+        \\+++ "b/src/\303\251.zig"
+        \\@@ -0,0 +1,2 @@
+        \\diff --git a/src/gone.zig b/src/gone.zig
+        \\+++ /dev/null
+        \\@@ -1,3 +0,0 @@
+        \\
+    ;
+    const map = try parseAddedLines(arena, diff);
+    const a_ranges = map.get("src/a.zig").?;
+    try testing.expectEqual(2, a_ranges.len);
+    try testing.expectEqual(rules.LineRange{ .start = 6, .end = 6 }, a_ranges[0]);
+    try testing.expectEqual(rules.LineRange{ .start = 11, .end = 13 }, a_ranges[1]);
+    const q_ranges = map.get("src/\xc3\xa9.zig").?;
+    try testing.expectEqual(1, q_ranges.len);
+    try testing.expectEqual(rules.LineRange{ .start = 1, .end = 2 }, q_ranges[0]);
+    try testing.expectEqual(null, map.get("src/gone.zig"));
 }
