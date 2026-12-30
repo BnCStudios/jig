@@ -49,6 +49,7 @@ pub const Rule = enum {
     agents_size,
     dash,
     workaround,
+    review_comment,
     zig_version,
     zig_fmt,
     denylist,
@@ -310,12 +311,16 @@ pub const Checker = struct {
     fn checkWorkarounds(self: *Checker, path: []const u8, text: []const u8) Allocator.Error!void {
         const syntax = Syntax.of(path) orelse return;
         const is_zig = std.mem.endsWith(u8, path, ".zig");
+        const check_review = isCodePath(path);
         var state: Syntax.State = .code;
         var lines: Lines = .init(text);
         while (lines.next()) |line| {
             if (is_zig and std.mem.startsWith(u8, std.mem.trimStart(u8, line, " \t"), "\\\\")) continue;
-            if (syntax.hasWorkaround(line, &state))
+            const flags = syntax.scanComment(line, &state);
+            if (flags.workaround)
                 try self.add(.workaround, path, lines.number, "comment announces a workaround; fix the cause", .{});
+            if (check_review and flags.review_comment)
+                try self.add(.review_comment, path, lines.number, "comment cites a review bot or comment ID; describe the behavior instead", .{});
         }
     }
 
@@ -631,11 +636,22 @@ const Syntax = struct {
         return unknown;
     }
 
-    /// Whether a comment in `line` starts with one of the phrases. `state`
-    /// goes from each line to the next.
-    fn hasWorkaround(self: *const Syntax, line: []const u8, state: *State) bool {
+    const Flags = struct {
+        workaround: bool = false,
+        review_comment: bool = false,
+
+        fn merge(a: Flags, b: Flags) Flags {
+            return .{
+                .workaround = a.workaround or b.workaround,
+                .review_comment = a.review_comment or b.review_comment,
+            };
+        }
+    };
+
+    /// Checks comments in `line` for workaround phrases and review-bot citations.
+    fn scanComment(self: *const Syntax, line: []const u8, state: *State) Flags {
         var i: usize = 0;
-        var is_found = false;
+        var flags: Flags = .{};
         const open_until: ?[]const u8 = switch (state.*) {
             .code => null,
             .block => self.block.?.close,
@@ -643,8 +659,11 @@ const Syntax = struct {
         };
         if (open_until) |close| {
             const end = std.mem.find(u8, line, close);
-            if (state.* == .block) is_found = startsWithPhrase(line[0 .. end orelse line.len]);
-            i = (end orelse return is_found) + close.len;
+            if (state.* == .block) {
+                const body = line[0 .. end orelse line.len];
+                flags = flags.merge(.{ .workaround = startsWithPhrase(body), .review_comment = isReviewCitation(body) });
+            }
+            i = (end orelse return flags) + close.len;
             state.* = .code;
         }
         next: while (i < line.len) {
@@ -652,27 +671,30 @@ const Syntax = struct {
             if (self.block) |block| if (std.mem.startsWith(u8, rest, block.open)) {
                 const body = rest[block.open.len..];
                 const end = std.mem.find(u8, body, block.close);
-                is_found = is_found or startsWithPhrase(body);
+                const slice = body[0 .. end orelse body.len];
+                flags = flags.merge(.{ .workaround = startsWithPhrase(slice), .review_comment = isReviewCitation(slice) });
                 if (end == null) state.* = .block;
-                i += block.open.len + (end orelse return is_found) + block.close.len;
+                i += block.open.len + (end orelse return flags) + block.close.len;
                 continue;
             };
             for (self.long_quotes) |quote| if (std.mem.startsWith(u8, rest, quote)) {
                 const end = std.mem.find(u8, rest[quote.len..], quote);
                 if (end == null) state.* = .{ .string = quote };
-                i += quote.len + (end orelse return is_found) + quote.len;
+                i += quote.len + (end orelse return flags) + quote.len;
                 continue :next;
             };
             for (self.line) |marker| {
-                if (std.mem.startsWith(u8, rest, marker) and isMarkerAllowed(marker[0], if (i == 0) ' ' else line[i - 1]))
-                    return is_found or startsWithPhrase(rest[marker.len..]);
+                if (std.mem.startsWith(u8, rest, marker) and isMarkerAllowed(marker[0], if (i == 0) ' ' else line[i - 1])) {
+                    const body = rest[marker.len..];
+                    return flags.merge(.{ .workaround = startsWithPhrase(body), .review_comment = isReviewCitation(body) });
+                }
             }
             i += switch (line[i]) {
                 '"', '\'', '`' => stringLength(rest),
                 else => 1,
             };
         }
-        return is_found;
+        return flags;
     }
 
     /// `#` is often something else within a word, and `//` within a URL.
@@ -949,6 +971,60 @@ test "stale release tags in README are reported against build.zig.zon" {
     try testing.expectEqual(@as(?usize, 2), scoped.findings.items[0].line);
     try testing.expectEqual(.stale_release_tag, scoped.findings.items[1].rule);
     try testing.expectEqual(@as(?usize, 2), scoped.findings.items[1].line);
+}
+
+fn isCodePath(path: []const u8) bool {
+    const ext = std.fs.path.extension(path);
+    const exts = [_][]const u8{ ".zig", ".c", ".h", ".cc", ".cpp", ".rs", ".go", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".py", ".sh" };
+    for (exts) |candidate| {
+        if (std.ascii.eqlIgnoreCase(ext, candidate)) return true;
+    }
+    return false;
+}
+
+/// True when comment text cites a review bot handle or a review comment ID.
+fn isReviewCitation(comment: []const u8) bool {
+    if (std.ascii.findIgnoreCasePos(comment, 0, "[bot]") != null) return true;
+    if (std.ascii.findIgnoreCasePos(comment, 0, "coderabbit") != null) return true;
+    const has_context =
+        std.ascii.findIgnoreCasePos(comment, 0, "regression") != null or
+        std.ascii.findIgnoreCasePos(comment, 0, "review") != null or
+        std.ascii.findIgnoreCasePos(comment, 0, "for ") != null;
+    if (!has_context) return false;
+    var pos: usize = 0;
+    while (std.mem.findScalarPos(u8, comment, pos, '#')) |hash| {
+        pos = hash + 1;
+        if (hash > 0 and !std.ascii.isWhitespace(comment[hash - 1])) continue;
+        var end = pos;
+        while (end < comment.len and std.ascii.isDigit(comment[end])) : (end += 1) {}
+        if (end - pos < 7) continue;
+        // Skip hex color literals such as `#112233aa`.
+        if (end < comment.len and std.ascii.isHex(comment[end])) continue;
+        return true;
+    }
+    return false;
+}
+
+test "review bot and comment ID citations are rejected in code comments" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const files = [_]File{.{ .path = "tests/sample.mjs" }};
+    var checker: Checker = try .init(arena, &files, .{ .has_oss = false });
+    try checker.checkFile("tests/sample.mjs",
+        \\// Regression tests for some-reviewer[bot] #1234567890:
+        \\// Regression tests for CodeRabbit #6189675825:
+        \\// Regression tests for reviewer #9876543210:
+        \\const color = "#11223344";
+        \\// GLB buffer validation
+        \\// Color literal #112233aa in a comment
+        \\
+    );
+    try testing.expectEqual(3, checker.findings.items.len);
+    try testing.expectEqual(.review_comment, checker.findings.items[0].rule);
+    try testing.expectEqual(@as(?usize, 1), checker.findings.items[0].line);
+    try testing.expectEqual(@as(?usize, 2), checker.findings.items[1].line);
+    try testing.expectEqual(@as(?usize, 3), checker.findings.items[2].line);
 }
 
 test "stale GitHub owner URLs are reported without matching sibling repos" {
