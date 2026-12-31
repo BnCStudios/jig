@@ -1327,6 +1327,52 @@ test "cached does not record a masked failure of a command without a filter" {
     for (0..2) |_| try tree.expectRun(&failed, exit_ok, "pass not recorded: the test records");
 }
 
+test "cached does not record a masked build failure in color or without its summary" {
+    var tree: CachedTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const failed = [_][:0]const u8{ "cached", "--", "sh", "-c", "sh fail.sh 2>&1 | cat" };
+    for ([_][]const u8{
+        "\\033[31merror: \\033[0mthe following command failed with 1 compilation errors:",
+        "\\033[31merror: \\033[0mthe following build command failed with exit code 1:",
+        "\\033[31mfailed command: \\033[0mzig test -Mroot=bad.zig",
+        "\\033[36m\\033[1mBuild Summary: \\033[0m0/3 steps succeeded\\033[2m (1 failed)\\033[0m",
+        "error: the following command failed with 1 compilation errors:",
+        "error: the following build command failed with exit code 1:",
+        "failed command: zig test -Mroot=bad.zig",
+    }) |line| {
+        try tree.write("fail.sh", try tree.arena.allocator().print("printf '{s}\\n' >&2; exit 1", .{line}));
+        for (0..2) |_| try tree.expectRun(&failed, exit_ok, "pass not recorded: the output shows a failed test");
+    }
+}
+
+test "cached does not record a masked panic after what a wrapper prints" {
+    var tree: CachedTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    try tree.write("panic.sh", "printf '1/1 panic.test.adds...thread 1 panic: broken\\nerror: the following test command terminated with signal ABRT:\\n' >&2; exit 1");
+    const failed = [_][:0]const u8{ "cached", "--", "sh", "-c", "{ printf \"running tests: \"; sh panic.sh; } 2>&1 | cat" };
+    for (0..2) |_| try tree.expectRun(&failed, exit_ok, "pass not recorded: the output shows a failed test");
+}
+
+test "cached does not record a zig test whose response file a shell passes on" {
+    var tree: CachedTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const arena = tree.arena.allocator();
+    const bin = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const script = "#!/bin/sh\nif [ \"$1\" = env ]; then echo '.{{ .version = \"1.0.0\", .zig_exe = \"{s}/zig\", .lib_dir = \"/usr\" }}'; else echo 'All 0 tests passed.' >&2; fi\n";
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "zig", .data = try arena.print(script, .{bin}) });
+    try tmp.dir.setFilePermissions(testing.io, "zig", .fromMode(0o755), .{});
+    try tree.environ.put("PATH", try arena.print("{s}:/usr/bin:/bin", .{bin}));
+    try tree.write("args.rsp", "a.zig");
+    try tree.write("sub/args.rsp", "a.zig --test-filter typo");
+    const args = [_][:0]const u8{ "cached", "--", "sh", "-c", "cd sub && exec \"$@\"", "sh", "zig", "test", "@args.rsp" };
+    for (0..2) |_| try tree.expectRun(&args, exit_ok, "pass not recorded: an @<file> argument");
+}
+
 test "cached does not wait for what a filtered command leaves behind" {
     var tree: CachedTree = undefined;
     try tree.init();

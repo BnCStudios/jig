@@ -17,13 +17,15 @@ const MAX_QUOTING: usize = 4;
 const MAX_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
 
 /// `argv` with the arguments of each response file of a `zig test` in place of its
-/// `@<file>`. One that cannot be read stays, and so does one named in another.
+/// `@<file>`. One that cannot be read stays, and so does one named in another. A command
+/// that only passes them on to `zig test` keeps them all, since it can change the directory.
 pub fn expand(arena: Allocator, io: Io, dir: Io.Dir, argv: []const []const u8) (Allocator.Error || Io.Cancelable)![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
-    var is_zig_test = false;
+    const program = if (argv.len > 0) std.fs.path.basename(argv[0]) else "";
+    const is_zig_test = argv.len > 1 and std.mem.eql(u8, argv[1], "test") and
+        (std.mem.eql(u8, program, "zig") or std.mem.eql(u8, program, "zig.exe"));
     for (argv, 0..) |word, i| {
         const before = if (i > 0) argv[i - 1] else "";
-        is_zig_test = is_zig_test or isZigTest(before, word);
         const bytes: ?[]const u8 = if (!is_zig_test or word.len == 0 or word[0] != '@' or std.mem.eql(u8, before, option)) null else dir.readFileAlloc(io, word[1..], arena, .limited(MAX_RESPONSE_BYTES)) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => |e| return e,
             else => null,
@@ -244,7 +246,7 @@ pub const Scan = struct {
 
     fn endLine(scan: *Scan) void {
         defer scan.assertInvariants();
-        const line = std.mem.trimEnd(u8, scan.line[0..@min(scan.len, scan.line.len)], "\r");
+        const line = std.mem.trimEnd(u8, stripColors(scan.line[0..@min(scan.len, scan.line.len)]), "\r");
         scan.len = 0;
         if (Summary.parse(line)) |summary| {
             scan.takeSummary(&summary);
@@ -295,10 +297,39 @@ pub const Scan = struct {
     }
 };
 
+/// Takes the color sequences, as in `\x1b[31m`, out of `line` in place.
+fn stripColors(line: []u8) []u8 {
+    var len: usize = 0;
+    var at: usize = 0;
+    while (at < line.len) {
+        if (std.mem.startsWith(u8, line[at..], "\x1b[")) {
+            const end = std.mem.findNonePos(u8, line, at + 2, digits ++ ";:") orelse line.len;
+            if (end < line.len and line[end] == 'm') {
+                at = end + 1;
+                continue;
+            }
+        }
+        line[len] = line[at];
+        len += 1;
+        at += 1;
+    }
+    return line[0..len];
+}
+
+/// How the compiler and the build runner start the line that names a failed command.
+const failed_commands = [_][]const u8{
+    "error: the following build command failed",
+    "error: the following command failed",
+    "error: the following test command failed",
+    "error: the following test command terminated with signal",
+    "failed command: ",
+};
+
 /// Whether a line outside of the records tells of a failure: what a runner prints after its
-/// summary, or the summary of a build.
+/// summary, the summary of a build, or a command that failed.
 fn isFailure(line: []const u8) bool {
     if (std.mem.startsWith(u8, line, "Build Summary: ")) return std.mem.find(u8, line, " failed") != null;
+    for (failed_commands) |start| if (std.mem.startsWith(u8, line, start)) return true;
     const end = std.mem.findNone(u8, line, digits) orelse return false;
     return end > 0 and (std.mem.eql(u8, line[end..], " errors were logged.") or std.mem.eql(u8, line[end..], " tests leaked memory."));
 }
@@ -482,6 +513,37 @@ test "a failure in the output counts without a filter" {
     }) |case| try expectVerdict(case[0], &.{ "sh", "-c", "zig test a.zig 2>&1 | cat" }, &.{case[1]});
 }
 
+test "a failed command counts, in color and after what a wrapper prints" {
+    const Case = struct { Verdict, []const u8 };
+    for ([_]Case{
+        .{ .failed, "error: the following build command failed with exit code 1:\n" },
+        .{ .failed, "error: the following command failed with 1 compilation errors:\n" },
+        .{ .failed, "error: the following test command failed with exit code 3:\n" },
+        .{ .failed, "running tests: 1/1 panic.test.adds...thread 1 panic: broken\nerror: the following test command terminated with signal ABRT:\n" },
+        .{ .failed, "failed command: /opt/zig test -Mroot=a.zig\n" },
+        .{ .failed, "\x1b[31merror: \x1b[0m\x1b[1mthe following command failed with 1 compilation errors:\n" },
+        .{ .failed, "\x1b[31mfailed command: \x1b[0m/opt/zig test -Mroot=a.zig\n" },
+        .{ .failed, "\x1b[36m\x1b[1mBuild Summary: \x1b[0m0/3 steps succeeded\x1b[2m (1 failed)\x1b[0m\n" },
+        .{ .failed, "\x1b[38;5;1m1 errors were logged.\x1b[m\r\n" },
+        .{ .matched, "\x1b[36m\x1b[1mBuild Summary: \x1b[0m3/3 steps succeeded\x1b[2m\x1b[0m\n" },
+        .{ .matched, "see error: the following command failed\n" },
+        .{ .matched, "\x1b[2Kfailed command: a\n" },
+        .{ .matched, "\x1b[31" },
+    }) |case| try expectVerdict(case[0], &.{ "sh", "-c", "zig build test 2>&1 | cat" }, &.{case[1]});
+}
+
+test "only color sequences are taken out of a line" {
+    for ([_][2][]const u8{
+        .{ "\x1b[1;31ma\x1b[0m [0m b\x1b[m", "a [0m b" },
+        .{ "\x1b[2Ka\x1b(0q\x1b[31", "\x1b[2Ka\x1b(0q\x1b[31" },
+        .{ "", "" },
+    }) |case| {
+        var buffer: [64]u8 = undefined;
+        @memcpy(buffer[0..case[0].len], case[0]);
+        try testing.expectEqualStrings(case[1], stripColors(buffer[0..case[0].len]));
+    }
+}
+
 test "an argument that can become a response file leaves the filters open" {
     const Case = struct { bool, []const []const u8 };
     for ([_]Case{
@@ -571,5 +633,24 @@ test "a response file stands for its arguments" {
         .{ &.{ "zig", "test", "@gone.rsp" }, &.{ "zig", "test", "@gone.rsp" } },
         .{ &.{ "zig", "test", option, "@flags.rsp" }, &.{ "zig", "test", option, "@flags.rsp" } },
         .{ &.{ "mail", "@flags.rsp" }, &.{ "mail", "@flags.rsp" } },
+        .{ &.{ "/opt/zig.exe", "test", "@flags.rsp" }, &.{ "/opt/zig.exe", "test", "a.zig", option, "it adds", "@more.rsp" } },
     }) |case| try testing.expectEqualDeep(case[1], try expand(arena_state.allocator(), testing.io, tmp.dir, case[0]));
+}
+
+test "a response file that a wrapper passes on to zig test is not read" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "args.rsp", .data = "a.zig" });
+    for ([_][]const []const u8{
+        &.{ "sh", "-c", "cd sub && exec \"$@\"", "sh", "zig", "test", "@args.rsp" },
+        &.{ "env", "-C", "sub", "zig", "test", "@args.rsp" },
+        &.{ "zig-wrapper", "test", "@args.rsp" },
+    }) |argv| {
+        const expanded = try expand(arena, testing.io, tmp.dir, argv);
+        try testing.expectEqualDeep(argv, expanded);
+        try testing.expect((try Filters.read(arena, expanded)).is_open);
+    }
 }
