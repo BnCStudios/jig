@@ -45,13 +45,14 @@ fn isZigTest(before: []const u8, word: []const u8) bool {
 pub const Filters = struct {
     texts: std.ArrayList([]const u8) = .empty,
     is_present: bool = false,
-    /// Whether some filter is only known to the shell that runs the command.
+    /// Whether some filter is only known to the shell that runs the command, or can be in a
+    /// response file that is not read.
     is_open: bool = false,
     /// Whether the command is `zig test` itself, and not a script or a build.
     is_direct: bool = false,
 
     fn assertInvariants(self: *const Filters) void {
-        std.debug.assert(self.is_present or (self.texts.items.len == 0 and !self.is_open and !self.is_direct));
+        std.debug.assert(self.is_present or (self.texts.items.len == 0 and !self.is_direct));
     }
 
     pub fn read(arena: Allocator, argv: []const []const u8) Allocator.Error!Filters {
@@ -61,11 +62,6 @@ pub const Filters = struct {
         var i: usize = 0;
         while (i < argv.len) : (i += 1) {
             is_zig_test = is_zig_test or (i > 0 and isZigTest(argv[i - 1], argv[i]));
-            if (is_zig_test and std.mem.startsWith(u8, argv[i], "@")) {
-                self.is_present = true;
-                self.is_open = true;
-                continue;
-            }
             if (!std.mem.eql(u8, argv[i], option)) {
                 try self.readShell(arena, argv[i], 0);
                 continue;
@@ -84,24 +80,27 @@ pub const Filters = struct {
         if (!has_option and std.mem.findScalar(u8, text, '@') == null) return;
         if (has_option) self.is_present = true;
         var words: Words = .{ .text = text };
-        var before: []const u8 = "";
-        var is_zig_test = false;
-        while (try words.next(arena)) |word| : (before = word.text) {
-            is_zig_test = is_zig_test or isZigTest(before, word.text);
+        while (try words.next(arena)) |word| {
+            if (hasResponseFile(word.text) or (depth == MAX_QUOTING and std.mem.findScalar(u8, word.text, '@') != null)) self.is_open = true;
             if (std.mem.eql(u8, word.text, option)) {
                 const value = try words.next(arena) orelse Words.Word{ .text = "", .is_literal = false };
                 if (value.is_literal) try self.texts.append(arena, value.text) else self.is_open = true;
-            } else if ((is_zig_test and std.mem.startsWith(u8, word.text, "@")) or
-                (depth == MAX_QUOTING and std.mem.findScalar(u8, word.text, '@') != null))
-            {
-                self.is_present = true;
-                self.is_open = true;
             } else if (depth < MAX_QUOTING and word.text.len < text.len) {
                 try self.readShell(arena, word.text, depth + 1);
             } else if (std.mem.find(u8, word.text, option) != null) self.is_open = true;
         }
     }
 };
+
+/// Whether a word can become an `@<file>`, as in `@a`, `F=@a` or `${F:-@a}`. A command that is
+/// not `zig test` itself can pass it on to one. `$@` and `user@host` are none.
+fn hasResponseFile(word: []const u8) bool {
+    for (word, 0..) |byte, i| {
+        if (byte != '@') continue;
+        if (i == 0 or (!std.ascii.isAlphanumeric(word[i - 1]) and std.mem.findScalar(u8, "${/._", word[i - 1]) == null)) return true;
+    }
+    return false;
+}
 
 /// The words of a shell command, without their quotes.
 const Words = struct {
@@ -138,7 +137,8 @@ const Words = struct {
 };
 
 pub const Verdict = enum {
-    /// Every run had a test that a filter names, and every filter named one.
+    /// Every run had a test that a filter names, and every filter named one. Without
+    /// filters, nothing in the output is against a pass.
     matched,
     /// A run had no tests, or a filter names none of those that ran.
     unmatched,
@@ -151,8 +151,8 @@ pub const Verdict = enum {
 /// What the output of a command says about its tests. Each stream has a `Scan`.
 pub const Evidence = struct {
     filters: *const Filters,
-    /// For each filter, whether a test that ran has it in its name.
-    is_matched: []bool,
+    /// For each filter, where it was found.
+    matches: []Match,
     run_count: usize = 0,
     /// Whether a run had no tests at all.
     has_empty_run: bool = false,
@@ -161,24 +161,44 @@ pub const Evidence = struct {
     /// Whether a run had only tests that no filter names.
     has_unmatched_run: bool = false,
     has_failed_test: bool = false,
-    /// Whether names and summaries do not go together, as when a test prints such lines.
+    /// Whether records and summaries do not go together, as when a test prints such lines.
     is_contradictory: bool = false,
-    /// Whether a filter is only in what is either a name or what the test printed.
-    is_ambiguous: bool = false,
+
+    const Match = enum {
+        none,
+        /// In what is either a name or what the test printed.
+        ambiguous,
+        /// In the name of a test that ran.
+        named,
+    };
 
     pub fn init(arena: Allocator, filters: *const Filters) Allocator.Error!Evidence {
-        const is_matched = try arena.alloc(bool, filters.texts.items.len);
-        @memset(is_matched, false);
-        return .{ .filters = filters, .is_matched = is_matched };
+        const matches = try arena.alloc(Match, filters.texts.items.len);
+        @memset(matches, .none);
+        return .{ .filters = filters, .matches = matches };
     }
 
     pub fn verdict(self: *const Evidence) Verdict {
         if (self.has_failed_test) return .failed;
         if (self.is_contradictory) return .unclear;
+        if (!self.filters.is_present) return if (self.filters.is_open) .unclear else .matched;
         if (self.has_empty_run) return .unmatched;
-        if (self.run_count == 0 or self.has_silent_run or self.is_ambiguous) return .unclear;
-        if (std.mem.findScalar(bool, self.is_matched, false) != null) return .unmatched;
-        return if (self.filters.is_open or self.is_matched.len == 0 or self.has_unmatched_run) .unclear else .matched;
+        if (self.run_count == 0 or self.has_silent_run) return .unclear;
+        if (std.mem.findScalar(Match, self.matches, .ambiguous) != null) return .unclear;
+        if (std.mem.findScalar(Match, self.matches, .none) != null) return .unmatched;
+        return if (self.filters.is_open or self.matches.len == 0 or self.has_unmatched_run) .unclear else .matched;
+    }
+};
+
+/// How a test ended, which the runner prints last, after what the test printed.
+const Status = enum {
+    unknown,
+    passed,
+    skipped,
+
+    fn parse(text: []const u8) Status {
+        if (std.mem.endsWith(u8, text, "OK")) return .passed;
+        return if (std.mem.endsWith(u8, text, "SKIP")) .skipped else .unknown;
     }
 };
 
@@ -193,14 +213,24 @@ pub const Scan = struct {
     count: u64 = 0,
     total: ?u64 = null,
     has_match: bool = false,
+    /// Of the last record, and how many of those before it have each.
+    status: Status = .unknown,
+    ended: std.EnumArray(Status, u64) = .initFill(0),
+
+    /// A status at the end of a line that is too long stays in what is kept of it.
+    const kept_end = "SKIP".len;
 
     fn assertInvariants(scan: *const Scan) void {
-        std.debug.assert(scan.count > 0 or (scan.total == null and !scan.has_match));
+        std.debug.assert(scan.count > 0 or (scan.total == null and !scan.has_match and scan.status == .unknown));
     }
 
     pub fn feed(scan: *Scan, chunk: []const u8) void {
         for (chunk) |byte| if (byte == '\n') scan.endLine() else {
-            if (scan.len < scan.line.len) scan.line[scan.len] = byte;
+            if (scan.len >= scan.line.len) {
+                const end = scan.line[scan.line.len - kept_end ..];
+                std.mem.copyForwards(u8, end[0 .. kept_end - 1], end[1..]);
+            }
+            scan.line[@min(scan.len, scan.line.len - 1)] = byte;
             scan.len +|= 1;
         };
     }
@@ -216,46 +246,69 @@ pub const Scan = struct {
         defer scan.assertInvariants();
         const line = std.mem.trimEnd(u8, scan.line[0..@min(scan.len, scan.line.len)], "\r");
         scan.len = 0;
-        if (Summary.parse(line)) |summary| scan.takeSummary(&summary) else if (Record.parse(line)) |record| scan.takeRecord(&record);
+        if (Summary.parse(line)) |summary| {
+            scan.takeSummary(&summary);
+        } else if (Record.parse(line)) |record| {
+            scan.takeRecord(&record);
+        } else if (scan.total != null) {
+            scan.status = .parse(line);
+        } else if (scan.count == 0 and isFailure(line)) scan.evidence.has_failed_test = true;
     }
 
     fn takeSummary(scan: *Scan, summary: *const Summary) void {
         const evidence = scan.evidence;
         evidence.run_count += 1;
+        if (scan.count > 0) scan.ended.getPtr(scan.status).* += 1;
         if (summary.failed > 0) evidence.has_failed_test = true;
         if (scan.count == 0) {
             if (summary.total == 0) evidence.has_empty_run = true else evidence.has_silent_run = true;
-        } else if (scan.count != summary.total or summary.is_simple != (scan.total == null) or scan.count != scan.total orelse scan.count) {
+        } else if (scan.count != summary.total or summary.is_simple != (scan.total == null) or scan.count != scan.total orelse scan.count or
+            scan.ended.get(.passed) != summary.passed or scan.ended.get(.skipped) != summary.skipped)
+        {
             evidence.is_contradictory = true;
         } else if (!scan.has_match) evidence.has_unmatched_run = true;
         scan.count = 0;
         scan.total = null;
         scan.has_match = false;
+        scan.status = .unknown;
+        scan.ended = .initFill(0);
     }
 
     fn takeRecord(scan: *Scan, record: *const Record) void {
         const evidence = scan.evidence;
         if (record.is_failed) evidence.has_failed_test = true;
-        if (scan.count == 0) scan.total = record.total;
+        if (scan.count == 0) scan.total = record.total else scan.ended.getPtr(scan.status).* += 1;
+        scan.status = record.status;
         scan.count += 1;
         if (record.total != scan.total or (record.index orelse scan.count) != scan.count) evidence.is_contradictory = true;
-        for (evidence.filters.texts.items, evidence.is_matched) |filter, *is_matched| {
+        for (evidence.filters.texts.items, evidence.matches) |filter, *match| {
             if (std.mem.find(u8, record.name, filter) == null) continue;
-            // INVARIANT: The compiler leaves out named tests without the filter, so there it is the name.
-            if (!evidence.filters.is_direct and std.mem.find(u8, record.name[0..record.certain_len], filter) == null) {
-                evidence.is_ambiguous = true;
+            // INVARIANT: The compiler leaves out named tests without any filter, so a single one is in the name.
+            const is_only_filter = evidence.filters.is_direct and evidence.matches.len == 1;
+            if (!is_only_filter and std.mem.find(u8, record.name[0..record.certain_len], filter) == null) {
+                if (match.* == .none) match.* = .ambiguous;
                 continue;
             }
-            is_matched.* = true;
+            match.* = .named;
             scan.has_match = true;
         }
     }
 };
 
+/// Whether a line outside of the records tells of a failure: what a runner prints after its
+/// summary, or the summary of a build.
+fn isFailure(line: []const u8) bool {
+    if (std.mem.startsWith(u8, line, "Build Summary: ")) return std.mem.find(u8, line, " failed") != null;
+    const end = std.mem.findNone(u8, line, digits) orelse return false;
+    return end > 0 and (std.mem.eql(u8, line[end..], " errors were logged.") or std.mem.eql(u8, line[end..], " tests leaked memory."));
+}
+
 /// The last line of a run. The runner has one form for a full pass, one for the rest, and
 /// one for backends that it keeps simple.
 const Summary = struct {
     total: u64,
+    passed: u64,
+    skipped: u64,
     failed: u64,
     is_simple: bool,
 
@@ -266,14 +319,18 @@ const Summary = struct {
             &.{ "", " passed, ", " skipped, ", " failed" },
         }, 0..) |form, index| {
             var rest = std.mem.cutPrefix(u8, line, form[0]) orelse continue;
-            var total: u64 = 0;
-            var last: u64 = 0;
-            for (form[1..]) |label| {
+            var counts: [3]u64 = @splat(0);
+            for (form[1..], counts[0 .. form.len - 1]) |label, *count| {
                 const end = std.mem.findNone(u8, rest, digits) orelse break;
-                last = std.fmt.parseInt(u64, rest[0..end], 10) catch break;
-                total +|= last;
+                count.* = std.fmt.parseInt(u64, rest[0..end], 10) catch break;
                 rest = std.mem.cutPrefix(u8, rest[end..], label) orelse break;
-            } else if (rest.len == 0) return .{ .total = total, .failed = if (index == 0) 0 else last, .is_simple = index == 2 };
+            } else if (rest.len == 0) return .{
+                .total = counts[0] +| counts[1] +| counts[2],
+                .passed = counts[0],
+                .skipped = counts[1],
+                .failed = counts[2],
+                .is_simple = index == 2,
+            };
         }
         return null;
     }
@@ -290,6 +347,7 @@ const Record = struct {
     certain_len: usize,
     index: ?u64 = null,
     total: ?u64 = null,
+    status: Status = .unknown,
     is_failed: bool,
 
     fn parse(line: []const u8) ?Record {
@@ -301,6 +359,7 @@ const Record = struct {
             var record = named(line[space + 1 ..]) orelse return null;
             record.index = std.fmt.parseInt(u64, line[0..slash], 10) catch return null;
             record.total = std.fmt.parseInt(u64, line[slash + 1 .. space], 10) catch return null;
+            record.status = .parse(status);
             record.is_failed = std.mem.startsWith(u8, status, "FAIL (") and std.mem.endsWith(u8, status, ")");
             return record;
         };
@@ -308,6 +367,7 @@ const Record = struct {
             if (!std.mem.eql(u8, status, known)) continue;
             var record = named(line) orelse return null;
             if (std.mem.findAny(u8, line[0..std.mem.find(u8, line, "test").?], " \t") != null) return null;
+            record.status = if (std.mem.eql(u8, known, " PASS")) .passed else .parse(known);
             record.is_failed = std.mem.eql(u8, known, " FAIL");
             return record;
         }
@@ -381,6 +441,70 @@ test "a pass counts only when a test that ran has the filter in its name" {
     try expectVerdict(.matched, &.{ "zig", "test", option, "adds", option, "a.test" }, &.{output});
 }
 
+test "what a test prints does not name another filter" {
+    const argv = [_][]const u8{ "zig", "test", "a.zig", option, "adds", option, "typo" };
+    try expectVerdict(.unclear, &argv, &.{"1/1 a.test.adds...checking typo...OK\nAll 1 tests passed.\n"});
+    try expectVerdict(.unmatched, &argv, &.{"1/1 a.test.adds...checking typo\nOK\nAll 1 tests passed.\n"});
+    try expectVerdict(.matched, &argv, &.{"1/2 a.test.adds...checking typo...OK\n2/2 a.test.typo...OK\nAll 2 tests passed.\n"});
+}
+
+test "the status of each record has to agree with the summary" {
+    const long: *const [2 * MAX_LINE_BYTES]u8 = &@splat('x');
+    const Case = struct { Verdict, []const u8 };
+    for ([_]Case{
+        .{ .unclear, "1/1 a.test.adds...SKIP\nAll 1 tests passed.\n" },
+        .{ .unclear, "1/1 a.test.adds...noise\nSKIP\nAll 1 tests passed.\n" },
+        .{ .unclear, "1/1 loading fixture.test.adds... done\nAll 1 tests passed.\n" },
+        .{ .unclear, "1/1 a.test.adds...OK\n0 passed; 1 skipped; 0 failed.\n" },
+        .{ .unclear, "1/2 a.test.adds...\n2/2 a.test.adds more...OK\nAll 2 tests passed.\n" },
+        .{ .unclear, "a.test.adds... SKIP\n1 passed, 0 skipped, 0 failed\n" },
+        .{ .unclear, "1/1 a.test.adds..." ++ long ++ "SKIP\nAll 1 tests passed.\n" },
+        .{ .matched, "1/1 a.test.adds..." ++ long ++ "OK\nAll 1 tests passed.\n" },
+        .{ .matched, "1/1 a.test.adds...SKIP\nnoise\nmoreOK\r\nAll 1 tests passed.\r\n" },
+        .{ .matched, "a.test.adds... SKIP\na.test.adds more... PASS\n1 passed, 1 skipped, 0 failed\n" },
+    }) |case| try expectVerdict(case[0], &.{ "zig", "test", "a.zig", option, "adds" }, &.{case[1]});
+}
+
+test "a failure in the output counts without a filter" {
+    const Case = struct { Verdict, []const u8 };
+    for ([_]Case{
+        .{ .failed, "1/1 a.test.adds...FAIL (Broken)\n0 passed; 0 skipped; 1 failed.\n" },
+        .{ .failed, "0 passed, 0 skipped, 1 failed\n" },
+        .{ .failed, "1/1 a.test.adds...OK\nAll 1 tests passed.\n1 errors were logged.\n" },
+        .{ .failed, "1/1 a.test.adds...OK\nAll 1 tests passed.\n1 tests leaked memory.\n" },
+        .{ .failed, "Build Summary: 1/3 steps succeeded (1 failed); 0/1 tests passed (1 failed)\n" },
+        .{ .unclear, "1/1 a.test.adds...thread 1 panic: broken\n" },
+        .{ .unclear, "1/1 a.test.adds...SKIP\nAll 1 tests passed.\n" },
+        .{ .matched, "Build Summary: 3/3 steps succeeded; 1/1 tests passed\n" },
+        .{ .matched, "All 0 tests passed.\n" },
+        .{ .matched, "compiled, errors were logged.\n" },
+        .{ .matched, "" },
+    }) |case| try expectVerdict(case[0], &.{ "sh", "-c", "zig test a.zig 2>&1 | cat" }, &.{case[1]});
+}
+
+test "an argument that can become a response file leaves the filters open" {
+    const Case = struct { bool, []const []const u8 };
+    for ([_]Case{
+        .{ true, &.{ "sh", "-c", "zig test \"$@\"", "sh", "@../flags.rsp" } },
+        .{ true, &.{ "sh", "-c", "zig test $1", "sh", "a.zig @../flags.rsp" } },
+        .{ true, &.{ "sh", "test.sh", "@flags.rsp" } },
+        .{ true, &.{ "sh", "-c", "set -- @flags.rsp; zig test \"$@\"" } },
+        .{ true, &.{ "sh", "-c", "F=@flags.rsp; zig test $F" } },
+        .{ true, &.{ "sh", "-c", "zig test ${F:-@flags.rsp}" } },
+        .{ true, &.{ "sh", "-c", "zig test \\@flags.rsp" } },
+        .{ false, &.{ "sh", "-c", "zig test \"$@\" ${@}", "sh", "a.zig" } },
+        .{ false, &.{ "sh", "-c", "ssh user@host node_modules/@scope/x" } },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[1][case[1].len - 1]});
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const filters: Filters = try .read(arena_state.allocator(), case[1]);
+        try testing.expectEqual(case[0], filters.is_open);
+        try testing.expect(!filters.is_present);
+        try expectVerdict(if (case[0]) .unclear else .matched, case[1], &.{"All 0 tests passed.\n"});
+    }
+}
+
 test "only the records of a runner that agree with its summary are evidence" {
     const Case = struct { Verdict, []const u8 };
     for ([_]Case{
@@ -428,7 +552,7 @@ test "filters are read from arguments and from shell commands" {
         defer arena_state.deinit();
         const filters: Filters = try .read(arena_state.allocator(), case[0]);
         errdefer std.debug.print("{s}\n", .{case[0][case[0].len - 1]});
-        try testing.expect(filters.is_present);
+        try testing.expect(filters.is_present or filters.is_open);
         try testing.expectEqualDeep(case[1], @as([]const []const u8, filters.texts.items));
         try testing.expectEqual(case[2], filters.is_open);
         try testing.expectEqual(case[3], filters.is_direct);

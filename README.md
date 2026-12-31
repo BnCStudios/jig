@@ -79,7 +79,7 @@ ztest witness --range src/foo.zig:10-25 --cmd "zig test src/foo.zig"
 
 ### Filters That Match Nothing (`ztest`)
 
-`ztest run --filter` and `ztest list --filter` exit `2` when no test has the text in its name, and print the near names. `ztest cached` does the same for a `zig test --test-filter` whose output does not show a test that ran with the filter in its name, since unnamed `test {}` blocks run whatever the filter is. A script or a build that does not show one keeps its exit status, and its pass is not recorded, and neither is one whose output shows a failed test. The `@<file>` of a `zig test` is read for filters too. A filter that only `build.zig` sees is not checked. `affected-tests` with nothing affected is a success.
+`ztest run --filter` and `ztest list --filter` exit `2` when no test has the text in its name, and print the near names. `ztest cached` does the same for a `zig test --test-filter` whose output does not show a test that ran with the filter in its name, since unnamed `test {}` blocks run whatever the filter is. A script or a build exits `2` too when its output shows that no such test ran. When that is not clear, it keeps its exit status and its pass is not recorded. With or without a filter, a pass is not recorded when the output shows a failed test or test records that contradict each other. The `@<file>` of a `zig test` is read for filters too, and a pass of a script that gets an `@<file>` is not recorded. A filter that only `build.zig` sees is not checked. `affected-tests` with nothing affected is a success.
 
 ### Kernel Headers and Documented Steps (`repo-check`)
 

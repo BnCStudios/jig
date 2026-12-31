@@ -39,7 +39,7 @@ pub const Digest = [Blake3.digest_length]u8;
 
 /// Bump when the digest input layout changes, or what counts as a pass, so old passes
 /// stop matching.
-const digest_layout = "jig test cache v4";
+const digest_layout = "jig test cache v5";
 const record_directory = ".jig-cache/ztest";
 const invalidated_directory = ".jig-cache/ztest-invalidated";
 const record_header = "jig test pass v1\n";

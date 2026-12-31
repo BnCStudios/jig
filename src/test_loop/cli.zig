@@ -45,9 +45,12 @@ const usage =
     \\  --force   run even if a pass is recorded
     \\
     \\  With --test-filter in <test-cmd>, some test that ran has to have the filter in its
-    \\  name. A `zig test` that does not show one is an error. A script or a build that does
-    \\  not is no error, and its pass is not recorded. A filter that only build.zig sees is
-    \\  not checked.
+    \\  name. A `zig test` that does not show one is an error. A script or a build is one
+    \\  only when its output shows that no such test ran; when that is not clear, its pass is
+    \\  not recorded. A filter that only build.zig sees is not checked.
+    \\
+    \\  A pass is not recorded either when the output shows a failed test, or when an
+    \\  @<file> in <test-cmd> is not read.
     \\
     \\run runs every test with <text> in its name, each in a process of its own.
     \\
@@ -439,15 +442,15 @@ fn runCached(
         .argv = argv,
         .cwd = .{ .path = cwd },
         .environ_map = &child_environ,
-        .stdout = if (filters.is_present) .pipe else .inherit,
-        .stderr = if (filters.is_present) .pipe else .inherit,
+        .stdout = .pipe,
+        .stderr = .pipe,
     }) catch |err| {
         try errors.print("ztest: cannot start {s}: {t}\n", .{ argv[0], err });
         return exit_error;
     };
     defer child.kill(io);
     var evidence: filter_evidence.Verdict = .matched;
-    const term = if (filters.is_present) try relayRun(arena, io, &child, &filters, &evidence, out, errors) else try child.wait(io);
+    const term = try relayRun(arena, io, &child, &filters, &evidence, out, errors);
     if (!term.success()) {
         if (term == .exited) return term.exited;
         try errors.print("ztest: the test command {f}\n", .{term});
@@ -461,6 +464,13 @@ fn runCached(
             return exit_error;
         },
         .unclear => {
+            if (!filters.is_present) {
+                try errors.print("ztest: pass not recorded: {s}\n", .{if (filters.is_open)
+                    "an @<file> argument can have a " ++ filter_evidence.option ++ " that is not read"
+                else
+                    "the test records in the output do not agree with a summary"});
+                return exit_ok;
+            }
             const problem_text = "the output does not show that a test which ran matches " ++ filter_evidence.option ++ "\n";
             if (filters.is_direct) {
                 try errors.writeAll("ztest: this is no pass: " ++ problem_text);
@@ -498,7 +508,7 @@ fn runCached(
 }
 
 /// Copies what the command prints until it exits, and sets `verdict` to what that says
-/// about its filters. Both streams are read at once, since a full one would block the
+/// about its tests. Both streams are read at once, since a full one would block the
 /// command, and which of them has the names depends on the backend. A process that the
 /// command leaves behind can keep them open, so their end is not waited for.
 fn relayRun(
@@ -1269,7 +1279,9 @@ test "cached asks a filtered zig test to show the test that it ran" {
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "zig", .data = try arena.print(script, .{bin}) });
     try tmp.dir.setFilePermissions(testing.io, "zig", .fromMode(0o755), .{});
     try tree.environ.put("PATH", try arena.print("{s}:/usr/bin:/bin", .{bin}));
-    const args = [_][:0]const u8{ "cached", "--", "zig", "test", "a.zig", "--test-filter", "adds" };
+    // INVARIANT: The path, since a bare name is looked up in the PATH of this process, which has the real `zig`.
+    const zig = try arena.dupeSentinel(u8, try arena.print("{s}/zig", .{bin}), 0);
+    const args = [_][:0]const u8{ "cached", "--", zig, "test", "a.zig", "--test-filter", "adds" };
     const Case = struct { []const u8, u8, []const u8 };
     for ([_]Case{
         .{ "1/1 a.test_0...OK\nAll 1 tests passed.\n", exit_error, "matches no test" },
@@ -1279,14 +1291,20 @@ test "cached asks a filtered zig test to show the test that it ran" {
         .{ "1/1 a.test.adds...FAIL (Broken)\n0 passed; 0 skipped; 1 failed.\n", exit_error, "the output shows a failed test" },
         .{ "1/2 a.test_0...OK\n2/2 a.test.adds...OK\nAll 2 tests passed.\n", exit_ok, "recorded pass" },
         .{ "1/1 a.test.it... adds...OK\nAll 1 tests passed.\n", exit_ok, "recorded pass" },
+        .{ "1/1 a.test.adds...SKIP\nAll 1 tests passed.\n", exit_error, "this is no pass: the output does not show" },
+        .{ "1/1 loading fixture.test.adds... done\nAll 1 tests passed.\n", exit_error, "this is no pass: the output does not show" },
     }) |case| {
         try tree.write("output.txt", case[0]);
         try tree.expectRun(&args, case[1], case[2]);
         try tree.expectRun(&args, case[1], if (case[1] == exit_ok) "cached pass" else case[2]);
     }
 
+    const two = args ++ [_][:0]const u8{ "--test-filter", "typo" };
+    try tree.write("output.txt", "1/1 a.test.adds...checking typo...OK\nAll 1 tests passed.\n");
+    for (0..2) |_| try tree.expectRun(&two, exit_error, "this is no pass: the output does not show");
+
     const flags = try arena.dupeSentinel(u8, try arena.print("@{s}/flags.rsp", .{bin}), 0);
-    const response = [_][:0]const u8{ "cached", "--", "zig", "test", flags };
+    const response = [_][:0]const u8{ "cached", "--", zig, "test", flags };
     try tree.write("output.txt", "1/1 a.test.adds...OK\nAll 1 tests passed.\n");
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "flags.rsp", .data = "a.zig --test-filter adds" });
     try tree.expectRun(&response, exit_ok, "recorded pass");
@@ -1294,6 +1312,19 @@ test "cached asks a filtered zig test to show the test that it ran" {
     try tree.expectRun(&response, exit_error, "matches no test");
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "flags.rsp", .data = "@more.rsp" });
     for (0..2) |_| try tree.expectRun(&response, exit_ok, "pass not recorded");
+    const forwarded = [_][:0]const u8{ "cached", "--", "sh", "-c", "zig test \"$@\"", "sh", flags };
+    for (0..2) |_| try tree.expectRun(&forwarded, exit_ok, "pass not recorded: an @<file> argument");
+}
+
+test "cached does not record a masked failure of a command without a filter" {
+    var tree: CachedTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    try tree.write("fail.sh", "printf '1/1 a.test.adds...FAIL (Broken)\\n0 passed; 0 skipped; 1 failed.\\n' >&2; exit 1");
+    const failed = [_][:0]const u8{ "cached", "--", "sh", "-c", "sh fail.sh 2>&1 | cat" };
+    for (0..2) |_| try tree.expectRun(&failed, exit_ok, "pass not recorded: the output shows a failed test");
+    try tree.write("fail.sh", "printf '1/1 a.test.adds...thread 1 panic: broken\\n' >&2; exit 1");
+    for (0..2) |_| try tree.expectRun(&failed, exit_ok, "pass not recorded: the test records");
 }
 
 test "cached does not wait for what a filtered command leaves behind" {
