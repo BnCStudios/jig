@@ -5,7 +5,7 @@ Command line tools that give people and coding agents fast, trustworthy feedback
 | Tool | Does |
 | --- | --- |
 | `affected-tests` | runs only the test targets whose inputs changed since their last pass |
-| `ztest` | caches passing test commands, runs one test, and mutates lines with `witness` |
+| `ztest` | caches passing test commands, runs tests by name or index, and mutates lines with `witness` |
 | `zloop` | answers "does it still compile?" from a resident incremental compiler |
 | `static-check` | reports direct I/O, unbounded allocation, unused imports, and policy findings |
 | `placement` | enforces module boundaries and API bans from a proved `placement.zon` contract |
@@ -15,7 +15,7 @@ Command line tools that give people and coding agents fast, trustworthy feedback
 | `jig govern` | gates builds on one host by available jobs and memory |
 | `jig-env` | hydrates SHA-256-pinned toolchain bundles into a user-space virtual environment |
 | `jig-effects` | probes for `zig-bnc` (`--emit-effects`), diffs `effects.lock.zon`, or falls back to `static-check` |
-| `repo-check` | language-agnostic repo hygiene checks (OSS files, hooks, LF, dashes, sizes, `--denylist --value-blind`) |
+| `repo-check` | language-agnostic repo hygiene checks (OSS files, hooks, LF, dashes, sizes, kernel headers, documented build steps, `--denylist --value-blind`) |
 | `non-zig` | fails on unlisted non-Zig files without a reason in `non_zig_allow.zon` |
 | `gate` | proves module reachability invariants and reproducible builds |
 | `jig exec`, `jig mcp` | runs a script backed by [turret](https://github.com/BnCStudios/turret) to search, edit, and check a repo |
@@ -73,8 +73,27 @@ jig-env run -- zig build test
 
 # POSIX-only fast feedback and mutation checks
 zloop check
+ztest run --filter "adds numbers" --runner <test-binary>
 ztest witness --range src/foo.zig:10-25 --cmd "zig test src/foo.zig"
 ```
+
+### Filters That Match Nothing (`ztest`)
+
+`ztest run --filter` and `ztest list --filter` exit `2` when no test has the text in its name, and print the near names. `ztest cached` does the same for a `zig test --test-filter` whose output does not show a test that ran with the filter in its name, since unnamed `test {}` blocks run whatever the filter is. A script or a build exits `2` too when its output shows that no such test ran. When that is not clear, it keeps its exit status and its pass is not recorded. With or without a filter, a pass is not recorded when the output shows a failed test or test records that contradict each other. The `@<file>` of a `zig test` is read for filters too, and a pass of a script that gets an `@<file>` is not recorded. A filter that only `build.zig` sees is not checked. `affected-tests` with nothing affected is a success.
+
+### Kernel Headers and Documented Steps (`repo-check`)
+
+Three line comments in a row are an earned comment, in any language, while both names lead somewhere:
+
+```zig
+// Kernel: <description>
+// Reference: <path#symbol>
+// Test: <path#test name>
+```
+
+Paths start at the repo root. With a `build.zig`, a Zig symbol has to be a declaration, with its containers as in `Outer.inner`, and a Zig test has to be a test. Elsewhere a name has to be in the code as a whole word.
+
+With a `build.zig`, the steps of `zig build <step>` commands in `README.md` and `AGENTS.md`, in inline code and in `sh` blocks, have to be in the build script or a file it imports. Nothing is run: names are followed through constants, options, arguments and loops, and a step that only a package or a run of the script could name is noted on stderr and does not fail.
 
 ### External Lane Targets (`jig lane`)
 

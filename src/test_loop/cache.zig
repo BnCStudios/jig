@@ -18,6 +18,10 @@ const Environ = std.process.Environ;
 const File = std.Io.File;
 const Io = std.Io;
 const path_ns = std.fs.path;
+const framed = @import("framed.zig");
+const hashCount = framed.hashCount;
+const hashField = framed.hashField;
+const hashList = framed.hashList;
 
 pub const MAX_FILES: usize = 64 * 1024;
 /// Trees hashed for one command: the project, path dependencies, and inputs.
@@ -27,15 +31,15 @@ pub const MAX_RECORDS: usize = 256;
 /// Largest `build.zig` or `build.zig.zon`.
 pub const MAX_BUILD_FILE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_WORKERS: usize = 8;
-const READ_BUFFER_BYTES = 64 * 1024;
 /// Words looked at in one argument, and shells quoted inside each other in it.
 const MAX_WORDS: usize = 16 * 1024;
 const MAX_QUOTING: usize = 8;
 
 pub const Digest = [Blake3.digest_length]u8;
 
-/// Bump when the digest input layout changes, so old passes stop matching.
-const digest_layout = "jig test cache v2";
+/// Bump when the digest input layout changes, or what counts as a pass, so old passes
+/// stop matching.
+const digest_layout = "jig test cache v5";
 const record_directory = ".jig-cache/ztest";
 const invalidated_directory = ".jig-cache/ztest-invalidated";
 const record_header = "jig test pass v1\n";
@@ -484,13 +488,7 @@ fn hashFile(io: Io, dir: Dir, entry: *Entry) !void {
     entry.stamp = stampOf(&stat);
     var hasher: Blake3 = .init(.{});
     hashField(&hasher, std.mem.asBytes(&stat.permissions));
-    var reader = file.reader(io, &.{});
-    var buffer: [READ_BUFFER_BYTES]u8 = undefined;
-    while (true) {
-        const len = reader.interface.readSliceShort(&buffer) catch return reader.err.?;
-        hasher.update(buffer[0..len]);
-        if (len < buffer.len) break;
-    }
+    try framed.hashContents(&hasher, io, file);
     hasher.final(&entry.digest);
 }
 
@@ -502,23 +500,6 @@ fn stampOf(stat: *const File.Stat) Digest {
     var digest: Digest = undefined;
     hasher.final(&digest);
     return digest;
-}
-
-fn hashCount(hasher: *Blake3, count: u64) void {
-    var bytes: [8]u8 = undefined;
-    std.mem.writeInt(u64, &bytes, count, .little);
-    hasher.update(&bytes);
-}
-
-/// Length-prefixed, so adjacent fields cannot be confused.
-fn hashField(hasher: *Blake3, bytes: []const u8) void {
-    hashCount(hasher, bytes.len);
-    hasher.update(bytes);
-}
-
-fn hashList(hasher: *Blake3, items: []const []const u8) void {
-    hashCount(hasher, items.len);
-    for (items) |item| hashField(hasher, item);
 }
 
 fn lessThanText(_: void, a: []const u8, b: []const u8) bool {
@@ -761,6 +742,13 @@ test "an edit that was undone keeps the key but alters the stamp" {
     const after = try tree.print(try tree.request());
     try testing.expectEqual(before.key, after.key);
     try testing.expect(!std.mem.eql(u8, &before.stamp, &after.stamp));
+}
+
+test "keys of older layouts stay retired" {
+    // INVARIANT: records of these layouts can hold a pass of a filter that named no test.
+    for ([_][]const u8{ "jig test cache v1", "jig test cache v2", "jig test cache v3" }) |retired| {
+        try testing.expect(!std.mem.eql(u8, retired, digest_layout));
+    }
 }
 
 test "flags, environment, directory, and tools alter the key" {

@@ -18,6 +18,16 @@ const usage =
     \\hooks, files that every public repo needs, sizes, links, dashes, workaround
     \\comments, and earned comments. It works for any language.
     \\
+    \\Three line comments in a row are the header of a tuned kernel, and what they name
+    \\has to be there, in tracked files:
+    \\  // Kernel: <description>
+    \\  // Reference: <path#symbol>
+    \\  // Test: <path#test name>
+    \\
+    \\With a build.zig, the steps of zig build commands in README.md and AGENTS.md, in
+    \\inline code and in sh blocks, have to be in the build script or in a file that it
+    \\imports. What only a package or a run of the script could tell is noted on stderr.
+    \\
     \\Names and modes come from the index, and contents from the working tree. So by
     \\default, text that is staged but no longer in the working tree is NOT seen. Use
     \\--staged in a pre-commit hook.

@@ -16,9 +16,9 @@ const Environ = std.process.Environ;
 const File = std.Io.File;
 const Io = std.Io;
 const Sha256 = std.crypto.hash.sha2.Sha256;
+const framed = @import("framed.zig");
 
 pub const MAX_ENV_BYTES: usize = 64 * 1024;
-const READ_BUFFER_BYTES: usize = 64 * 1024;
 
 pub const Digest = [Sha256.digest_length]u8;
 
@@ -55,20 +55,9 @@ pub const Compiler = struct {
         var contents: Sha256 = .init(.{});
         var file = try Dir.cwd().openFile(io, compiler.exe, .{});
         defer file.close(io);
-        var reader = file.reader(io, &.{});
-        var buffer: [READ_BUFFER_BYTES]u8 = undefined;
-        while (true) {
-            const len = reader.interface.readSliceShort(&buffer) catch return reader.err.?;
-            contents.update(buffer[0..len]);
-            if (len < buffer.len) break;
-        }
+        try framed.hashContents(&contents, io, file);
         var hasher: Sha256 = .init(.{});
-        for ([_][]const u8{ compiler.version, &contents.finalResult(), compiler.lib_dir }) |field| {
-            var length: [8]u8 = undefined;
-            std.mem.writeInt(u64, &length, field.len, .little);
-            hasher.update(&length);
-            hasher.update(field);
-        }
+        for ([_][]const u8{ compiler.version, &contents.finalResult(), compiler.lib_dir }) |field| framed.hashField(&hasher, field);
         return hasher.finalResult();
     }
 };

@@ -7,6 +7,8 @@ const Allocator = std.mem.Allocator;
 const cache = @import("cache.zig");
 const compiler_ns = @import("compiler.zig");
 const failure_record = @import("failure_record.zig");
+const filter_evidence = @import("filter_evidence.zig");
+const near_names = @import("near_names.zig");
 const runner = @import("runner.zig");
 const witness = @import("witness.zig");
 const Format = failure_record.Format;
@@ -20,11 +22,17 @@ const MAX_WATCHED: usize = cache.MAX_ROOTS + 2;
 /// Reads of the event queue after a command, which hold far more events than
 /// the kernel queues by default.
 const MAX_WATCH_READS: usize = 1024;
+/// Most output read after a command exited: two full pipes of the largest usual size.
+const MAX_LATE_BYTES: usize = 2 * 1024 * 1024;
+/// How often a command that prints nothing is checked for its exit.
+const exit_poll: Io.Duration = .fromMilliseconds(20);
 
 const usage =
     \\usage:
     \\  ztest cached [--input <path>]... [--output <path>]... [--force] -- <test-cmd...>
-    \\  ztest list --runner <test-binary>
+    \\  ztest list --runner <test-binary> [--filter <text>]
+    \\  ztest run --filter <text> --runner <test-binary>
+    \\                [--seed <n>] [--timeout-ms <n>] [--format text|json]
     \\  ztest run-one --index <n> --runner <test-binary>
     \\                [--seed <n>] [--timeout-ms <n>] [--format text|json]
     \\  ztest witness (--range <file:start-end>... | --diff <file|->) --cmd <test-cmd>
@@ -36,14 +44,25 @@ const usage =
     \\  --output  do not hash this path: the command writes it
     \\  --force   run even if a pass is recorded
     \\
+    \\  With --test-filter in <test-cmd>, some test that ran has to have the filter in its
+    \\  name. A `zig test` that does not show one is an error. A script or a build is one
+    \\  only when its output shows that no such test ran; when that is not clear, its pass is
+    \\  not recorded. A filter that only build.zig sees is not checked.
+    \\
+    \\  A pass is not recorded either when the output shows a failed test, or when an
+    \\  @<file> in <test-cmd> is not read.
+    \\
+    \\run runs every test with <text> in its name, each in a process of its own.
+    \\
     \\exit status:
     \\  cached exits like <test-cmd>, or with 0 when it is skipped. Otherwise:
     \\  0  success; for witness, no mutant survived or timed out, and at least one
     \\     was killed unless there was nothing to mutate
     \\  1  test failure; for witness, a mutant survived or timed out, or none of
     \\     the tested mutants was killed
-    \\  2  error, including a test command that fails before any mutation or
-    \\     cannot be executed (exit 126 or 127) or ends abnormally
+    \\  2  error, including a filter that matches no test, and a test command that
+    \\     fails before any mutation or cannot be executed (exit 126 or 127) or
+    \\     ends abnormally
     \\
 ;
 
@@ -51,7 +70,17 @@ const exit_ok: u8 = 0;
 const exit_failed: u8 = 1;
 const exit_error: u8 = 2;
 
-const RunOne = struct { options: runner.Options, index: u32, format: Format };
+const RunOne = struct {
+    options: runner.Options,
+    index: u32,
+    format: Format,
+    /// The name that `index` had when it was picked, since the binary can be another by now.
+    expected_name: ?[]const u8 = null,
+};
+
+const Run = struct { options: runner.Options, filter: []const u8, format: Format };
+
+const List = struct { options: runner.Options, filter: ?[]const u8 };
 
 const Witness = struct {
     range_storage: [MAX_RANGE_ARGS]witness.LineRange,
@@ -75,7 +104,8 @@ const Cached = struct {
 const Command = union(enum) {
     help,
     cached: Cached,
-    list: runner.Options,
+    list: List,
+    run: Run,
     run_one: RunOne,
     witness: Witness,
 };
@@ -94,6 +124,7 @@ const ParseError = error{
 const Flag = enum {
     @"--runner",
     @"--index",
+    @"--filter",
     @"--seed",
     @"--timeout-ms",
     @"--format",
@@ -104,7 +135,10 @@ const Flag = enum {
 };
 
 fn allowed(verb: []const u8) ?[]const Flag {
-    if (std.mem.eql(u8, verb, "list")) return &.{.@"--runner"};
+    if (std.mem.eql(u8, verb, "list")) return &.{ .@"--runner", .@"--filter" };
+    if (std.mem.eql(u8, verb, "run")) {
+        return &.{ .@"--runner", .@"--filter", .@"--seed", .@"--timeout-ms", .@"--format" };
+    }
     if (std.mem.eql(u8, verb, "run-one")) {
         return &.{ .@"--runner", .@"--index", .@"--seed", .@"--timeout-ms", .@"--format" };
     }
@@ -126,6 +160,7 @@ fn parse(args: []const [:0]const u8) ParseError!Command {
 
     var binary: ?[]const u8 = null;
     var index: ?u32 = null;
+    var filter: ?[]const u8 = null;
     var seed: u32 = 0;
     var timeout_ms: u32 = runner.DEFAULT_TIMEOUT_MS;
     var format: Format = .text;
@@ -149,6 +184,10 @@ fn parse(args: []const [:0]const u8) ParseError!Command {
         switch (flag) {
             .@"--runner" => binary = value,
             .@"--index" => index = try parseInt(value, 0, runner.MAX_TESTS - 1),
+            .@"--filter" => {
+                if (value.len == 0) return error.InvalidValue;
+                filter = value;
+            },
             .@"--seed" => seed = try parseInt(value, 0, std.math.maxInt(u32)),
             .@"--timeout-ms" => timeout_ms = try parseInt(value, 1, runner.MAX_TIMEOUT_MS),
             .@"--format" => format = std.meta.stringToEnum(Format, value) orelse
@@ -180,7 +219,12 @@ fn parse(args: []const [:0]const u8) ParseError!Command {
         .seed = seed,
         .timeout_ms = timeout_ms,
     };
-    if (std.mem.eql(u8, verb, "list")) return .{ .list = options };
+    if (std.mem.eql(u8, verb, "list")) return .{ .list = .{ .options = options, .filter = filter } };
+    if (std.mem.eql(u8, verb, "run")) return .{ .run = .{
+        .options = options,
+        .filter = filter orelse return error.MissingOption,
+        .format = format,
+    } };
     return .{ .run_one = .{
         .options = options,
         .index = index orelse return error.MissingOption,
@@ -269,9 +313,16 @@ fn dispatch(init: std.process.Init, out: *Io.Writer) !u8 {
             var stderr = Io.File.stderr().writerStreaming(init.io, &buffer);
             defer stderr.interface.flush() catch {};
             const cwd = try std.process.currentPathAlloc(init.io, init.arena.allocator());
-            return runCached(init.arena.allocator(), init.io, cwd, init.environ_map, &request, &stderr.interface);
+            return runCached(init.arena.allocator(), init.io, cwd, init.environ_map, &request, out, &stderr.interface);
         },
-        .list => |options| return list(init.gpa, init.io, options, out),
+        .list => |request| {
+            var stderr = Io.File.stderr().writerStreaming(init.io, &.{});
+            return list(init.gpa, init.io, request, out, &stderr.interface);
+        },
+        .run => |request| {
+            var stderr = Io.File.stderr().writerStreaming(init.io, &.{});
+            return runMatching(init.gpa, init.io, request, out, &stderr.interface);
+        },
         .run_one => |options| return runOne(init.gpa, init.io, options, out),
         .witness => |options| {
             var buffer: [1024]u8 = undefined;
@@ -289,6 +340,7 @@ fn runCached(
     cwd_path: []const u8,
     environ: *const std.process.Environ.Map,
     request: *const Cached,
+    out: *Io.Writer,
     errors: *Io.Writer,
 ) !u8 {
     const dir = Io.Dir.cwd();
@@ -322,10 +374,12 @@ fn runCached(
         };
         try tools.appendSlice(arena, &.{ compiler.exe, compiler.lib_dir });
     }
+    // INVARIANT: the key has what is in response files, which can be outside of the project.
+    const expanded = try filter_evidence.expand(arena, io, cwd_dir, argv);
     var input: cache.Request = .{
         .root = try findProject(arena, io, cwd),
         .cwd = cwd,
-        .argv = argv,
+        .argv = expanded,
         .environ = &child_environ,
         .tools = tools.items,
         .inputs = paths[0].items,
@@ -383,19 +437,52 @@ fn runCached(
     } else try errors.print("ztest: not cacheable: {s}\n", .{problem});
     try errors.flush();
 
+    const filters: filter_evidence.Filters = try .read(arena, expanded);
     var child = std.process.spawn(io, .{
         .argv = argv,
         .cwd = .{ .path = cwd },
         .environ_map = &child_environ,
+        .stdout = .pipe,
+        .stderr = .pipe,
     }) catch |err| {
         try errors.print("ztest: cannot start {s}: {t}\n", .{ argv[0], err });
         return exit_error;
     };
-    const term = try child.wait(io);
+    defer child.kill(io);
+    var evidence: filter_evidence.Verdict = .matched;
+    const term = try relayRun(arena, io, &child, &filters, &evidence, out, errors);
     if (!term.success()) {
         if (term == .exited) return term.exited;
         try errors.print("ztest: the test command {f}\n", .{term});
         return exit_error;
+    }
+
+    switch (evidence) {
+        .matched => {},
+        .unmatched => {
+            try errors.writeAll("ztest: " ++ filter_evidence.option ++ " matches no test, so this is no pass; check the spelling of the filter\n");
+            return exit_error;
+        },
+        .unclear => {
+            if (!filters.is_present) {
+                try errors.print("ztest: pass not recorded: {s}\n", .{if (filters.is_open)
+                    "an @<file> argument can have a " ++ filter_evidence.option ++ " that is not read"
+                else
+                    "the test records in the output do not agree with a summary"});
+                return exit_ok;
+            }
+            const problem_text = "the output does not show that a test which ran matches " ++ filter_evidence.option ++ "\n";
+            if (filters.is_direct) {
+                try errors.writeAll("ztest: this is no pass: " ++ problem_text);
+                return exit_error;
+            }
+            try errors.writeAll("ztest: pass not recorded: " ++ problem_text);
+            return exit_ok;
+        },
+        .failed => {
+            try errors.writeAll("ztest: pass not recorded: the output shows a failed test\n");
+            return if (filters.is_direct) exit_error else exit_ok;
+        },
     }
 
     const passed = before orelse return exit_ok;
@@ -418,6 +505,75 @@ fn runCached(
     };
     try errors.print("ztest: recorded pass {x} ({d} files)\n", .{ passed.key[0..6], passed.file_count });
     return exit_ok;
+}
+
+/// Copies what the command prints until it exits, and sets `verdict` to what that says
+/// about its tests. Both streams are read at once, since a full one would block the
+/// command, and which of them has the names depends on the backend. A process that the
+/// command leaves behind can keep them open, so their end is not waited for.
+fn relayRun(
+    arena: Allocator,
+    io: Io,
+    child: *std.process.Child,
+    filters: *const filter_evidence.Filters,
+    verdict: *filter_evidence.Verdict,
+    out: *Io.Writer,
+    errors: *Io.Writer,
+) !std.process.Child.Term {
+    // INVARIANT: Taken from the child, since waiting for it closes what it has.
+    const files = [_]Io.File{ child.stdout.?, child.stderr.? };
+    child.stdout = null;
+    child.stderr = null;
+    defer for (files) |file| file.close(io);
+    var has_exited: Io.Event = .unset;
+    var waiter = try io.concurrent(waitOrKill, .{ child, io, &has_exited });
+    defer _ = waiter.cancel(io) catch {};
+
+    var streams: Io.File.MultiReader.Buffer(2) = undefined;
+    var output: Io.File.MultiReader = undefined;
+    output.init(arena, io, streams.toStreams(), &files);
+    defer output.deinit();
+    var evidence: filter_evidence.Evidence = try .init(arena, filters);
+    var scans: [2]filter_evidence.Scan = .{ .{ .evidence = &evidence }, .{ .evidence = &evidence } };
+    var late_bytes: usize = 0;
+    while (late_bytes < MAX_LATE_BYTES) {
+        // INVARIANT: Looked at first: what the command wrote is all there once it has exited.
+        const is_late = has_exited.isSet();
+        output.fill(4096, .{ .duration = .{ .raw = if (is_late) .zero else exit_poll, .clock = .awake } }) catch |err| switch (err) {
+            error.Timeout => if (is_late) break else continue,
+            error.EndOfStream => {
+                try output.checkAnyError();
+                break;
+            },
+            else => |e| return e,
+        };
+        for (&scans, [_]*Io.Writer{ out, errors }, 0..) |*scan, writer, i| {
+            const reader = output.reader(i);
+            const chunk = reader.buffered();
+            if (chunk.len == 0) continue;
+            try writer.writeAll(chunk);
+            try writer.flush();
+            scan.feed(chunk);
+            if (is_late) late_bytes += chunk.len;
+            reader.tossBuffered();
+        }
+    }
+    for (&scans) |*scan| scan.finish();
+    verdict.* = evidence.verdict();
+    return waiter.await(io);
+}
+
+/// Waits for the child, and does not leave it running when canceled.
+fn waitOrKill(child: *std.process.Child, io: Io, has_exited: *Io.Event) std.process.Child.WaitError!std.process.Child.Term {
+    defer has_exited.set(io);
+    const running = child.*;
+    return child.wait(io) catch |err| {
+        if (err == error.Canceled) {
+            child.* = running;
+            child.kill(io);
+        }
+        return err;
+    };
 }
 
 /// Whether the command can be skipped. If not, the record is removed: until the
@@ -538,14 +694,68 @@ fn findCommand(arena: Allocator, io: Io, cwd: []const u8, search_path: []const u
     return null;
 }
 
-fn list(gpa: Allocator, io: Io, options: runner.Options, out: *Io.Writer) !u8 {
+fn list(gpa: Allocator, io: Io, request: List, out: *Io.Writer, errors: *Io.Writer) !u8 {
+    var tests = try listTests(gpa, io, request.options);
+    defer tests.deinit(gpa);
+    const count = try tests.write(out, request.filter);
+    if (count > 0) return exit_ok;
+    try writeNoMatch(errors, &tests, request.filter orelse return exit_ok, request.options.runner);
+    return exit_error;
+}
+
+fn listTests(gpa: Allocator, io: Io, options: runner.Options) !runner.TestList {
     var session: runner.Session = undefined;
     try session.open(gpa, io, options);
     defer session.close();
-    var tests = try session.list();
+    return session.list();
+}
+
+fn runMatching(gpa: Allocator, io: Io, request: Run, out: *Io.Writer, errors: *Io.Writer) !u8 {
+    var tests = try listTests(gpa, io, request.options);
     defer tests.deinit(gpa);
-    try tests.write(out);
-    return exit_ok;
+    var run_count: usize = 0;
+    var failed_count: usize = 0;
+    var matches = tests.matching(request.filter);
+    while (matches.next()) |match| {
+        const one: RunOne = .{ .options = request.options, .index = match.index, .format = request.format, .expected_name = match.name };
+        run_count += 1;
+        const status = runOne(gpa, io, one, out) catch |err| switch (err) {
+            error.TestListChanged => {
+                try errors.writeAll("ztest: the test binary changed during the run; test ");
+                try failure_record.writeJsonString(errors, match.name);
+                try errors.print(" is no longer at index {d}\n", .{match.index});
+                return exit_error;
+            },
+            else => |e| return e,
+        };
+        failed_count += @intFromBool(status != exit_ok);
+        try out.flush();
+    }
+    if (run_count == 0) {
+        try writeNoMatch(errors, &tests, request.filter, request.options.runner);
+        return exit_error;
+    }
+    try errors.print("ztest: {d} of {d} tests run, {d} failed\n", .{ run_count, tests.count(), failed_count });
+    return if (failed_count == 0) exit_ok else exit_failed;
+}
+
+/// Says that `filter` matches nothing, and what else it may have been meant to be.
+fn writeNoMatch(errors: *Io.Writer, tests: *const runner.TestList, filter: []const u8, binary: []const u8) Io.Writer.Error!void {
+    try errors.writeAll("ztest: no test matches ");
+    try failure_record.writeJsonString(errors, filter);
+    try errors.print(" ({d} tests in the binary)\n", .{tests.count()});
+    var near: near_names.Nearest = .{ .wanted = filter, .extent = .part };
+    var all = tests.matching("");
+    while (all.next()) |entry| near.add(entry.name);
+    for (near.slice()) |name| {
+        try errors.writeAll("ztest: near name: ");
+        try failure_record.writeTextEscaped(errors, name);
+        try errors.writeByte('\n');
+    }
+    if (near.count > 0) return;
+    try errors.writeAll("ztest: see all names with: ztest list --runner ");
+    try writeShellQuoted(errors, binary);
+    try errors.writeByte('\n');
 }
 
 fn runOne(gpa: Allocator, io: Io, request: RunOne, out: *Io.Writer) !u8 {
@@ -555,7 +765,8 @@ fn runOne(gpa: Allocator, io: Io, request: RunOne, out: *Io.Writer) !u8 {
     defer session.close();
     var tests = try session.list();
     defer tests.deinit(gpa);
-    const name = try tests.name(request.index);
+    const name = tests.name(request.index) catch |err| return if (request.expected_name == null) err else error.TestListChanged;
+    if (request.expected_name) |expected| if (!std.mem.eql(u8, name, expected)) return error.TestListChanged;
     const outcome = try session.runOne(request.index);
     if (outcome.ok()) {
         try writePassed(out, name, outcome.status, request.format);
@@ -720,7 +931,12 @@ const testing = std.testing;
 
 test "list and run-one arguments" {
     const listed = try parse(&.{ "list", "--runner", "./t" });
-    try testing.expectEqualStrings("./t", listed.list.runner);
+    try testing.expectEqualStrings("./t", listed.list.options.runner);
+    try testing.expectEqual(null, listed.list.filter);
+    const some = try parse(&.{ "run", "--filter", "adds", "--runner", "t", "--seed", "3", "--format", "json" });
+    try testing.expectEqualStrings("adds", some.run.filter);
+    try testing.expectEqual(3, some.run.options.seed);
+    try testing.expectEqual(Format.json, some.run.format);
     const one = try parse(&.{ "run-one", "--index", "4", "--runner", "t", "--seed", "0x10" });
     try testing.expectEqual(4, one.run_one.index);
     try testing.expectEqual(16, one.run_one.options.seed);
@@ -779,7 +995,7 @@ test "cached skips a command only after a settled pass of the same inputs" {
     for (steps) |step| {
         try tmp.dir.writeFile(testing.io, .{ .sub_path = step.file, .data = step.data });
         var discarded: Io.Writer.Allocating = .init(arena);
-        try testing.expectEqual(step.status, try runCached(arena, testing.io, cwd, &environ, &request, &discarded.writer));
+        try testing.expectEqual(step.status, try runCached(arena, testing.io, cwd, &environ, &request, &discarded.writer, &discarded.writer));
         const runs = try Io.Dir.cwd().readFileAlloc(testing.io, log, arena, .limited(4096));
         try testing.expectEqual(step.runs, std.mem.countScalar(u8, runs, '\n'));
     }
@@ -788,13 +1004,13 @@ test "cached skips a command only after a settled pass of the same inputs" {
     // hashed, so it can make the same inputs fail.
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "hook.sh", .data = "! grep -q broken \"$1\" || exit 3" });
     var discarded: Io.Writer.Allocating = .init(arena);
-    try testing.expectEqual(exit_ok, try runCached(arena, testing.io, cwd, &environ, &request, &discarded.writer));
+    try testing.expectEqual(exit_ok, try runCached(arena, testing.io, cwd, &environ, &request, &discarded.writer, &discarded.writer));
     try Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = log, .data = "broken\n" });
-    try testing.expectEqual(exit_ok, try runCached(arena, testing.io, cwd, &environ, &request, &discarded.writer));
+    try testing.expectEqual(exit_ok, try runCached(arena, testing.io, cwd, &environ, &request, &discarded.writer, &discarded.writer));
     request.force = true;
-    try testing.expectEqual(3, try runCached(arena, testing.io, cwd, &environ, &request, &discarded.writer));
+    try testing.expectEqual(3, try runCached(arena, testing.io, cwd, &environ, &request, &discarded.writer, &discarded.writer));
     request.force = false;
-    try testing.expectEqual(3, try runCached(arena, testing.io, cwd, &environ, &request, &discarded.writer));
+    try testing.expectEqual(3, try runCached(arena, testing.io, cwd, &environ, &request, &discarded.writer, &discarded.writer));
 }
 
 /// A project of its own in a temporary directory, for whole `cached` runs.
@@ -825,7 +1041,7 @@ const CachedTree = struct {
     fn expectRun(tree: *CachedTree, args: []const [:0]const u8, status: u8, message: []const u8) !void {
         const request = try parse(args);
         var errors: Io.Writer.Allocating = .init(tree.arena.allocator());
-        const result = try runCached(tree.arena.allocator(), testing.io, tree.cwd, &tree.environ, &request.cached, &errors.writer);
+        const result = try runCached(tree.arena.allocator(), testing.io, tree.cwd, &tree.environ, &request.cached, &errors.writer, &errors.writer);
         errdefer std.debug.print("exit {d}: {s}", .{ result, errors.written() });
         try testing.expectEqual(status, result);
         try testing.expect(std.mem.find(u8, errors.written(), message) != null);
@@ -989,6 +1205,242 @@ test "cached runs the command when its storage is unavailable" {
     }
 }
 
+test "a filter that matches no test is an error, with the names that are near" {
+    const gpa = testing.allocator;
+    const self_path = try std.process.executablePathAlloc(testing.io, gpa);
+    defer gpa.free(self_path);
+    const wanted = "near_names.test.the distance counts edits, of the whole name or its nearest part";
+    const Case = struct { filter: [:0]const u8, status: u8, out: []const u8, errors: []const u8 };
+    for ([_][:0]const u8{ "run", "list" }) |verb| for ([_]Case{
+        .{ .filter = "distance counts edits", .status = exit_ok, .out = wanted, .errors = "" },
+        .{ .filter = "distence counts edits", .status = exit_error, .out = "", .errors = wanted },
+        .{ .filter = "zzzzzzzz", .status = exit_error, .out = "", .errors = "see all names with: ztest list --runner '" },
+    }) |case| {
+        const request = try parse(&.{ verb, "--runner", self_path, "--filter", case.filter });
+        var out: Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        var errors: Io.Writer.Allocating = .init(gpa);
+        defer errors.deinit();
+        const status = switch (request) {
+            .run => |run| try runMatching(gpa, testing.io, run, &out.writer, &errors.writer),
+            .list => |options| try list(gpa, testing.io, options, &out.writer, &errors.writer),
+            else => unreachable,
+        };
+        errdefer std.debug.print("{s} {s}: exit {d}\n{s}{s}", .{ verb, case.filter, status, out.written(), errors.written() });
+        try testing.expectEqual(case.status, status);
+        try testing.expect(std.mem.find(u8, out.written(), case.out) != null);
+        try testing.expect(std.mem.find(u8, errors.written(), case.errors) != null);
+        try testing.expectEqual(case.status == exit_ok, out.written().len > 0);
+    };
+}
+
+test "cached neither passes nor records a run in which the filter names no test" {
+    var tree: CachedTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const empty = "All 0 tests passed.";
+    const simple = "0 passed, 0 skipped, 0 failed";
+    const unnamed = "1/1 a.test_0...OK\\nAll 1 tests passed.";
+    const named = "1/2 a.test_0...OK\\n2/2 a.test.it adds...OK\\nAll 2 tests passed.";
+    const Case = struct { []const u8, u8, []const u8 };
+    for ([_]Case{
+        .{ "printf '" ++ empty ++ "\\n' >&2", exit_error, "matches no test" },
+        .{ "printf '" ++ simple ++ "\\n'", exit_error, "matches no test" },
+        .{ "printf '" ++ empty ++ "\\n' 2>&1", exit_error, "matches no test" },
+        .{ "printf '" ++ unnamed ++ "\\n' >&2", exit_error, "matches no test" },
+        .{ "printf 'compiled\\n'", exit_ok, "pass not recorded: the output does not show" },
+        .{ "printf '" ++ empty ++ "\\n' >&2; exit 7", 7, empty },
+    }) |case| {
+        const args = [_][:0]const u8{ "cached", "--", "sh", "-c", try tree.arena.allocator().dupeSentinel(u8, case[0], 0), "sh", "--test-filter", "it adds" };
+        for (0..2) |_| try tree.expectRun(&args, case[1], case[2]);
+    }
+    const failed = "1/1 a.test.it adds...FAIL (Broken)\\n0 passed; 0 skipped; 1 failed.";
+    const masked = [_][:0]const u8{ "cached", "--", "sh", "-c", "sh -c \"printf '" ++ failed ++ "\\n' >&2; exit 1\" 2>&1 | cat", "sh", "--test-filter", "it adds" };
+    for (0..2) |_| try tree.expectRun(&masked, exit_ok, "pass not recorded: the output shows a failed test");
+    for ([_][:0]const u8{ "printf '" ++ named ++ "\\n' >&2", "printf 'a.test.it adds... PASS\\n1 passed, 0 skipped, 0 failed\\n'" }) |script| {
+        const args = [_][:0]const u8{ "cached", "--", "sh", "-c", script, "sh", "--test-filter", "it adds" };
+        try tree.expectRun(&args, exit_ok, "\nztest: recorded pass");
+        try tree.expectRun(&args, exit_ok, "cached pass");
+    }
+    const inner = [_][:0]const u8{ "cached", "--", "sh", "-c", "sh print.sh --test-filter 'it ads' 2>&1" };
+    try tree.write("print.sh", "printf '" ++ named ++ "\\n' >&2");
+    try tree.expectRun(&inner, exit_error, "matches no test");
+}
+
+test "cached asks a filtered zig test to show the test that it ran" {
+    var tree: CachedTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const arena = tree.arena.allocator();
+    const bin = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const script = "#!/bin/sh\nif [ \"$1\" = env ]; then echo '.{{ .version = \"1.0.0\", .zig_exe = \"{s}/zig\", .lib_dir = \"/usr\" }}'; else cat output.txt >&2; fi\n";
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "zig", .data = try arena.print(script, .{bin}) });
+    try tmp.dir.setFilePermissions(testing.io, "zig", .fromMode(0o755), .{});
+    try tree.environ.put("PATH", try arena.print("{s}:/usr/bin:/bin", .{bin}));
+    // INVARIANT: The path, since a bare name is looked up in the PATH of this process, which has the real `zig`.
+    const zig = try arena.dupeSentinel(u8, try arena.print("{s}/zig", .{bin}), 0);
+    const args = [_][:0]const u8{ "cached", "--", zig, "test", "a.zig", "--test-filter", "adds" };
+    const Case = struct { []const u8, u8, []const u8 };
+    for ([_]Case{
+        .{ "1/1 a.test_0...OK\nAll 1 tests passed.\n", exit_error, "matches no test" },
+        .{ "", exit_error, "this is no pass: the output does not show" },
+        .{ "All 1 tests passed.\n", exit_error, "this is no pass: the output does not show" },
+        .{ "loading fixture.test.adds... done\n1/1 a.test_0...OK\nAll 1 tests passed.\n", exit_error, "matches no test" },
+        .{ "1/1 a.test.adds...FAIL (Broken)\n0 passed; 0 skipped; 1 failed.\n", exit_error, "the output shows a failed test" },
+        .{ "1/2 a.test_0...OK\n2/2 a.test.adds...OK\nAll 2 tests passed.\n", exit_ok, "recorded pass" },
+        .{ "1/1 a.test.it... adds...OK\nAll 1 tests passed.\n", exit_ok, "recorded pass" },
+        .{ "1/1 a.test.adds...SKIP\nAll 1 tests passed.\n", exit_error, "this is no pass: the output does not show" },
+        .{ "1/1 loading fixture.test.adds... done\nAll 1 tests passed.\n", exit_error, "this is no pass: the output does not show" },
+    }) |case| {
+        try tree.write("output.txt", case[0]);
+        try tree.expectRun(&args, case[1], case[2]);
+        try tree.expectRun(&args, case[1], if (case[1] == exit_ok) "cached pass" else case[2]);
+    }
+
+    const two = args ++ [_][:0]const u8{ "--test-filter", "typo" };
+    try tree.write("output.txt", "1/1 a.test.adds...checking typo...OK\nAll 1 tests passed.\n");
+    for (0..2) |_| try tree.expectRun(&two, exit_error, "this is no pass: the output does not show");
+
+    const flags = try arena.dupeSentinel(u8, try arena.print("@{s}/flags.rsp", .{bin}), 0);
+    const response = [_][:0]const u8{ "cached", "--", zig, "test", flags };
+    try tree.write("output.txt", "1/1 a.test.adds...OK\nAll 1 tests passed.\n");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "flags.rsp", .data = "a.zig --test-filter adds" });
+    try tree.expectRun(&response, exit_ok, "recorded pass");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "flags.rsp", .data = "a.zig --test-filter misspelled" });
+    try tree.expectRun(&response, exit_error, "matches no test");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "flags.rsp", .data = "@more.rsp" });
+    for (0..2) |_| try tree.expectRun(&response, exit_ok, "pass not recorded");
+    const forwarded = [_][:0]const u8{ "cached", "--", "sh", "-c", "zig test \"$@\"", "sh", flags };
+    for (0..2) |_| try tree.expectRun(&forwarded, exit_ok, "pass not recorded: an @<file> argument");
+}
+
+test "cached does not record a masked failure of a command without a filter" {
+    var tree: CachedTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    try tree.write("fail.sh", "printf '1/1 a.test.adds...FAIL (Broken)\\n0 passed; 0 skipped; 1 failed.\\n' >&2; exit 1");
+    const failed = [_][:0]const u8{ "cached", "--", "sh", "-c", "sh fail.sh 2>&1 | cat" };
+    for (0..2) |_| try tree.expectRun(&failed, exit_ok, "pass not recorded: the output shows a failed test");
+    try tree.write("fail.sh", "printf '1/1 a.test.adds...thread 1 panic: broken\\n' >&2; exit 1");
+    for (0..2) |_| try tree.expectRun(&failed, exit_ok, "pass not recorded: the test records");
+}
+
+test "cached does not record a masked build failure in color or without its summary" {
+    var tree: CachedTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const failed = [_][:0]const u8{ "cached", "--", "sh", "-c", "sh fail.sh 2>&1 | cat" };
+    for ([_][]const u8{
+        "\\033[31merror: \\033[0mthe following command failed with 1 compilation errors:",
+        "\\033[31merror: \\033[0mthe following build command failed with exit code 1:",
+        "\\033[31mfailed command: \\033[0mzig test -Mroot=bad.zig",
+        "\\033[36m\\033[1mBuild Summary: \\033[0m0/3 steps succeeded\\033[2m (1 failed)\\033[0m",
+        "error: the following command failed with 1 compilation errors:",
+        "error: the following build command failed with exit code 1:",
+        "failed command: zig test -Mroot=bad.zig",
+    }) |line| {
+        try tree.write("fail.sh", try tree.arena.allocator().print("printf '{s}\\n' >&2; exit 1", .{line}));
+        for (0..2) |_| try tree.expectRun(&failed, exit_ok, "pass not recorded: the output shows a failed test");
+    }
+}
+
+test "cached does not record a masked panic after what a wrapper prints" {
+    var tree: CachedTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    try tree.write("panic.sh", "printf '1/1 panic.test.adds...thread 1 panic: broken\\nerror: the following test command terminated with signal ABRT:\\n' >&2; exit 1");
+    const failed = [_][:0]const u8{ "cached", "--", "sh", "-c", "{ printf \"running tests: \"; sh panic.sh; } 2>&1 | cat" };
+    for (0..2) |_| try tree.expectRun(&failed, exit_ok, "pass not recorded: the output shows a failed test");
+}
+
+test "cached does not record a zig test whose response file a shell passes on" {
+    var tree: CachedTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const arena = tree.arena.allocator();
+    const bin = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const script = "#!/bin/sh\nif [ \"$1\" = env ]; then echo '.{{ .version = \"1.0.0\", .zig_exe = \"{s}/zig\", .lib_dir = \"/usr\" }}'; else echo 'All 0 tests passed.' >&2; fi\n";
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "zig", .data = try arena.print(script, .{bin}) });
+    try tmp.dir.setFilePermissions(testing.io, "zig", .fromMode(0o755), .{});
+    try tree.environ.put("PATH", try arena.print("{s}:/usr/bin:/bin", .{bin}));
+    try tree.write("args.rsp", "a.zig");
+    try tree.write("sub/args.rsp", "a.zig --test-filter typo");
+    const args = [_][:0]const u8{ "cached", "--", "sh", "-c", "cd sub && exec \"$@\"", "sh", "zig", "test", "@args.rsp" };
+    for (0..2) |_| try tree.expectRun(&args, exit_ok, "pass not recorded: an @<file> argument");
+}
+
+test "cached does not wait for what a filtered command leaves behind" {
+    var tree: CachedTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const start: Io.Timestamp = .now(testing.io, .awake);
+    const fill = "head -c 60000 /dev/zero | tr '\\0' x; ";
+    for ([_][:0]const u8{
+        "sleep 30 & " ++ fill ++ "printf '\\n1/1 a.test.adds...OK\\nAll 1 tests passed.\\n' >&2",
+        "timeout 30 yes & printf '1/1 a.test.adds...OK\\nAll 1 tests passed.\\n' >&2",
+    }) |script| try tree.expectRun(&.{ "cached", "--", "sh", "-c", script, "sh", "--test-filter", "adds" }, exit_ok, "recorded pass");
+    try testing.expect(start.durationTo(.now(testing.io, .awake)).toSeconds() < 20);
+}
+
+test "cached reads both streams of a filtered command at once" {
+    var tree: CachedTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const fill = "head -c 300000 /dev/zero | tr '\\0' x";
+    const script = fill ++ "; " ++ fill ++ " >&2; printf '\\n1/1 a.test.adds...OK\\nAll 1 tests passed.\\n' >&2; " ++ fill;
+    try tree.expectRun(&.{ "cached", "--", "sh", "-c", script, "sh", "--test-filter", "adds" }, exit_ok, "recorded pass");
+}
+
+/// One message of a test runner. Lengths and numbers are little-endian.
+fn appendMessage(arena: Allocator, bytes: *std.ArrayList(u8), tag: std.zig.Server.Message.Tag, body: []const u8) !void {
+    var header: [8]u8 = undefined;
+    std.mem.writeInt(u32, header[0..4], @backingInt(tag), .little);
+    std.mem.writeInt(u32, header[4..8], @intCast(body.len), .little);
+    try bytes.appendSlice(arena, &header);
+    try bytes.appendSlice(arena, body);
+}
+
+test "run does not run a test that took the index of the one it picked" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    // WIRE: each start answers with metadata and a passed result, and ends after the 28
+    // bytes of three requests. The second start can list another test at the same index.
+    for ([_][]const u8{ "first", "second" }, [_][]const u8{ "a.test.wanted\x00", "a.test.another\x00" }) |file, names| {
+        var bytes: std.ArrayList(u8) = .empty;
+        const counts = [_]u8{ @intCast(names.len), 0, 0, 0, 1, 0, 0, 0 };
+        try appendMessage(arena, &bytes, .test_metadata, try std.mem.concat(arena, u8, &.{ &counts, &@as([8]u8, @splat(0)), names }));
+        try appendMessage(arena, &bytes, .test_results, &@as([@sizeOf(std.zig.Server.Message.TestResults)]u8, @splat(0)));
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = file, .data = bytes.items });
+    }
+    const binary = try std.fs.path.joinZ(arena, &.{ root, "runner" });
+    const script = "#!/bin/sh\ncd '{s}' || exit 1\nif [ -e seen ]; then cat {s}; else : > seen; cat first; fi\nhead -c 28 > /dev/null\n";
+    const Case = struct { []const u8, u8, []const u8, []const u8 };
+    for ([_]Case{
+        .{ "first", exit_ok, "pass: a.test.wanted\n", "1 of 1 tests run, 0 failed" },
+        .{ "second", exit_error, "", "the test binary changed during the run; test \"a.test.wanted\" is no longer at index 0" },
+    }) |case| {
+        tmp.dir.deleteFile(testing.io, "seen") catch {};
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "runner", .data = try arena.print(script, .{ root, case[0] }) });
+        try tmp.dir.setFilePermissions(testing.io, "runner", .fromMode(0o755), .{});
+        const request = try parse(&.{ "run", "--runner", binary, "--filter", "wanted", "--timeout-ms", "10000" });
+        var out: Io.Writer.Allocating = .init(arena);
+        var errors: Io.Writer.Allocating = .init(arena);
+        const status = try runMatching(testing.allocator, testing.io, request.run, &out.writer, &errors.writer);
+        errdefer std.debug.print("{s}: exit {d}\n{s}{s}", .{ case[0], status, out.written(), errors.written() });
+        try testing.expectEqual(case[1], status);
+        try testing.expectEqualStrings(case[2], out.written());
+        try testing.expect(std.mem.find(u8, errors.written(), case[3]) != null);
+    }
+}
+
 test "witness arguments" {
     const command = try parse(&.{
         "witness",       "--range", "a.zig:1-2", "--range", "b.zig:3", "--cmd", "zig build test",
@@ -1012,6 +1464,11 @@ test "invalid arguments are rejected" {
         .{ error.MissingValue, &.{ "list", "--runner" } },
         .{ error.MissingOption, &.{"list"} },
         .{ error.MissingOption, &.{ "run-one", "--runner", "t" } },
+        .{ error.UnknownOption, &.{ "run-one", "--runner", "t", "--filter", "a" } },
+        .{ error.MissingOption, &.{ "run", "--runner", "t" } },
+        .{ error.MissingOption, &.{ "run", "--filter", "a" } },
+        .{ error.InvalidValue, &.{ "run", "--runner", "t", "--filter", "" } },
+        .{ error.InvalidValue, &.{ "list", "--runner", "t", "--filter", "" } },
         .{ error.MissingOption, &.{ "witness", "--cmd", "true" } },
         .{ error.MissingOption, &.{ "witness", "--diff", "-" } },
         .{ error.InvalidValue, &.{ "witness", "--range", "a.zig" } },
@@ -1256,17 +1713,17 @@ test "failed forced run with read-only record dir invalidates stale cached pass"
     var errors: Io.Writer.Allocating = .init(testing.allocator);
     defer errors.deinit();
 
-    try testing.expectEqual(exit_ok, try runCached(arena, testing.io, root, &environ, &base_req.cached, &errors.writer));
+    try testing.expectEqual(exit_ok, try runCached(arena, testing.io, root, &environ, &base_req.cached, &errors.writer, &errors.writer));
     var d = try tmp.dir.openDir(testing.io, "proj/.jig-cache/ztest", .{ .iterate = true });
     defer d.close(testing.io);
     try d.setPermissions(testing.io, .fromMode(0o555));
     defer d.setPermissions(testing.io, .fromMode(0o755)) catch {};
 
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "proj/out.txt", .data = "fail\n" });
-    try testing.expectEqual(@as(u8, 7), try runCached(arena, testing.io, root, &environ, &force_req.cached, &errors.writer));
+    try testing.expectEqual(@as(u8, 7), try runCached(arena, testing.io, root, &environ, &force_req.cached, &errors.writer, &errors.writer));
     try d.setPermissions(testing.io, .fromMode(0o755));
 
-    try testing.expectEqual(@as(u8, 7), try runCached(arena, testing.io, root, &environ, &base_req.cached, &errors.writer));
+    try testing.expectEqual(@as(u8, 7), try runCached(arena, testing.io, root, &environ, &base_req.cached, &errors.writer, &errors.writer));
 }
 
 test "forced run refuses to execute when neither record nor marker is writable" {
@@ -1294,7 +1751,7 @@ test "forced run refuses to execute when neither record nor marker is writable" 
     var errors: Io.Writer.Allocating = .init(testing.allocator);
     defer errors.deinit();
 
-    try testing.expectEqual(exit_ok, try runCached(arena, testing.io, root, &environ, &base_req.cached, &errors.writer));
+    try testing.expectEqual(exit_ok, try runCached(arena, testing.io, root, &environ, &base_req.cached, &errors.writer, &errors.writer));
 
     var rec_dir = try tmp.dir.openDir(testing.io, "proj/.jig-cache/ztest", .{ .iterate = true });
     defer rec_dir.close(testing.io);
@@ -1311,7 +1768,7 @@ test "forced run refuses to execute when neither record nor marker is writable" 
     defer state_dir.setPermissions(testing.io, .fromMode(0o755)) catch {};
 
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "proj/out.txt", .data = "fail\n" });
-    try testing.expectEqual(exit_error, try runCached(arena, testing.io, root, &environ, &force_req.cached, &errors.writer));
+    try testing.expectEqual(exit_error, try runCached(arena, testing.io, root, &environ, &force_req.cached, &errors.writer, &errors.writer));
     try testing.expect(std.mem.find(u8, errors.written(), "refusing run") != null);
 }
 
@@ -1339,7 +1796,7 @@ test "ordinary run removes stale pass when marker dir is inaccessible" {
     var errors: Io.Writer.Allocating = .init(testing.allocator);
     defer errors.deinit();
 
-    try testing.expectEqual(exit_ok, try runCached(arena, testing.io, root, &environ, &base_req.cached, &errors.writer));
+    try testing.expectEqual(exit_ok, try runCached(arena, testing.io, root, &environ, &base_req.cached, &errors.writer, &errors.writer));
     try tmp.dir.createDirPath(testing.io, "proj/.jig-cache/ztest-invalidated");
     var inv_dir = try tmp.dir.openDir(testing.io, "proj/.jig-cache/ztest-invalidated", .{ .iterate = true });
     defer inv_dir.close(testing.io);
@@ -1347,9 +1804,9 @@ test "ordinary run removes stale pass when marker dir is inaccessible" {
     defer inv_dir.setPermissions(testing.io, .fromMode(0o755)) catch {};
 
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "proj/out.txt", .data = "fail\n" });
-    try testing.expectEqual(@as(u8, 7), try runCached(arena, testing.io, root, &environ, &base_req.cached, &errors.writer));
+    try testing.expectEqual(@as(u8, 7), try runCached(arena, testing.io, root, &environ, &base_req.cached, &errors.writer, &errors.writer));
     try inv_dir.setPermissions(testing.io, .fromMode(0o755));
-    try testing.expectEqual(@as(u8, 7), try runCached(arena, testing.io, root, &environ, &base_req.cached, &errors.writer));
+    try testing.expectEqual(@as(u8, 7), try runCached(arena, testing.io, root, &environ, &base_req.cached, &errors.writer, &errors.writer));
 }
 
 test "forced run removes pass and executes even when marker and fallback are unavailable" {
@@ -1377,7 +1834,7 @@ test "forced run removes pass and executes even when marker and fallback are una
     var errors: Io.Writer.Allocating = .init(testing.allocator);
     defer errors.deinit();
 
-    try testing.expectEqual(exit_ok, try runCached(arena, testing.io, root, &environ, &base_req.cached, &errors.writer));
+    try testing.expectEqual(exit_ok, try runCached(arena, testing.io, root, &environ, &base_req.cached, &errors.writer, &errors.writer));
     try tmp.dir.createDirPath(testing.io, "proj/.jig-cache/ztest-invalidated");
     var inv_dir = try tmp.dir.openDir(testing.io, "proj/.jig-cache/ztest-invalidated", .{ .iterate = true });
     defer inv_dir.close(testing.io);
@@ -1389,7 +1846,7 @@ test "forced run removes pass and executes even when marker and fallback are una
     defer state_dir.setPermissions(testing.io, .fromMode(0o755)) catch {};
 
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "proj/out.txt", .data = "fail\n" });
-    try testing.expectEqual(@as(u8, 7), try runCached(arena, testing.io, root, &environ, &force_req.cached, &errors.writer));
+    try testing.expectEqual(@as(u8, 7), try runCached(arena, testing.io, root, &environ, &force_req.cached, &errors.writer, &errors.writer));
 }
 
 test "ordinary run refuses execution when marker lookup and all invalidations fail" {
@@ -1417,7 +1874,7 @@ test "ordinary run refuses execution when marker lookup and all invalidations fa
     var errors: Io.Writer.Allocating = .init(testing.allocator);
     defer errors.deinit();
 
-    try testing.expectEqual(exit_ok, try runCached(arena, testing.io, root, &environ, &base_req.cached, &errors.writer));
+    try testing.expectEqual(exit_ok, try runCached(arena, testing.io, root, &environ, &base_req.cached, &errors.writer, &errors.writer));
     try tmp.dir.createDirPath(testing.io, "proj/.jig-cache/ztest-invalidated");
     var rec_dir = try tmp.dir.openDir(testing.io, "proj/.jig-cache/ztest", .{ .iterate = true });
     defer rec_dir.close(testing.io);
@@ -1434,11 +1891,11 @@ test "ordinary run refuses execution when marker lookup and all invalidations fa
     defer state_dir.setPermissions(testing.io, .fromMode(0o755)) catch {};
 
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "proj/out.txt", .data = "fail\n" });
-    try testing.expectEqual(exit_error, try runCached(arena, testing.io, root, &environ, &base_req.cached, &errors.writer));
+    try testing.expectEqual(exit_error, try runCached(arena, testing.io, root, &environ, &base_req.cached, &errors.writer, &errors.writer));
     try testing.expect(std.mem.find(u8, errors.written(), "refusing run") != null);
     try inv_dir.setPermissions(testing.io, .fromMode(0o755));
     try rec_dir.setPermissions(testing.io, .fromMode(0o755));
     try state_dir.setPermissions(testing.io, .fromMode(0o755));
-    try testing.expectEqual(@as(u8, 7), try runCached(arena, testing.io, root, &environ, &force_req.cached, &errors.writer));
-    try testing.expectEqual(@as(u8, 7), try runCached(arena, testing.io, root, &environ, &base_req.cached, &errors.writer));
+    try testing.expectEqual(@as(u8, 7), try runCached(arena, testing.io, root, &environ, &force_req.cached, &errors.writer, &errors.writer));
+    try testing.expectEqual(@as(u8, 7), try runCached(arena, testing.io, root, &environ, &base_req.cached, &errors.writer, &errors.writer));
 }

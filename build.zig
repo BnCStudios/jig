@@ -305,7 +305,7 @@ pub fn build(b: *std.Build) void {
     const repo_check = b.addExecutable(.{
         .name = repo_check_cli_name,
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/repo_check/cli.zig"),
+            .root_source_file = b.path("src/repo_check_main.zig"),
             .target = b.graph.host,
             .optimize = .safe,
         }),
@@ -325,7 +325,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     repo_check_e2e_tests.root_module.addOptions("paths", repo_check_paths);
-    repo_check_e2e_tests.root_module.addAnonymousImport("repo_check", .{ .root_source_file = b.path("src/repo_check/root.zig") });
+    repo_check_e2e_tests.root_module.addImport("repo_check_main", repo_check.root_module);
     const run_repo_check_e2e_tests = b.addRunArtifact(repo_check_e2e_tests);
     run_repo_check_e2e_tests.setCwd(b.path("."));
 
@@ -352,7 +352,10 @@ pub fn build(b: *std.Build) void {
     b.step("audit-boundaries", "Check that the repo has what it needs, and no tool state").dependOn(&run_audit_boundaries.step);
 
     const repo_check_test_step = b.step("test-repo-check", "Run only the tests of `repo-check` and of the audit steps");
-    repo_check_test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = repo_check.root_module })).step);
+    repo_check_test_step.dependOn(&b.addRunArtifact(b.addTest(.{
+        .root_module = repo_check.root_module,
+        .filters = &.{"repo_check"},
+    })).step);
     repo_check_test_step.dependOn(&run_repo_check_e2e_tests.step);
     repo_check_test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = audit_tool.root_module })).step);
 
