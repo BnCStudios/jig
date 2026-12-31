@@ -1,12 +1,15 @@
 //! Checks that tests notice changes: mutates operators and literals on changed
 //! lines, one at a time, runs a test command against each mutant, and reports
 //! the mutants that no test caught. Files are restored byte for byte, except
-//! that edits made by others while a mutant runs are kept and reported.
+//! that edits made by others while a mutant runs are kept and reported. With a
+//! compiler that has `--emit-mutants=`, a single test binary has all mutants and
+//! no file changes.
 
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Tag = std.zig.Token.Tag;
+const compiled_mutants = @import("compiled_mutants.zig");
 const failure_record = @import("failure_record.zig");
 const runner = @import("runner.zig");
 
@@ -339,9 +342,15 @@ pub const Survivor = struct {
     mutated: []const u8,
 };
 
+/// A mutant that the compiler made, and what the tests said to it.
+pub const Tested = struct { mutant: compiled_mutants.Mutant, verdict: Verdict };
+
 pub const Report = struct {
     arena: std.heap.ArenaAllocator,
     survivors: []const Survivor = &.{},
+    /// Every tested mutant when the compiler made them, and null when the source
+    /// was rewritten.
+    mutants: ?[]const Tested = null,
     /// Mutations found on the changed lines.
     generated: u32 = 0,
     counts: std.EnumArray(Verdict, u32) = .initFill(0),
@@ -374,7 +383,9 @@ pub const Report = struct {
     }
 
     fn writeText(report: *const Report, w: *Io.Writer) Io.Writer.Error!void {
-        for (report.survivors) |survivor| {
+        if (report.mutants) |mutants| {
+            for (mutants) |*tested_mutant| try writeTested(w, tested_mutant);
+        } else for (report.survivors) |survivor| {
             try w.print("SURVIVED {s}:{d}:{d}: `", .{
                 survivor.path, survivor.line, survivor.column,
             });
@@ -387,7 +398,28 @@ pub const Report = struct {
         for (std.enums.values(Verdict)) |verdict| {
             try w.print(", {d} {t}", .{ report.counts.get(verdict), verdict });
         }
-        try w.print(", {d} not run; files restored\n", .{report.notRun()});
+        try w.print(", {d} not run; {s}\n", .{
+            report.notRun(),
+            if (report.mutants == null) "files restored" else "compiled once, no file changed",
+        });
+    }
+
+    fn writeTested(w: *Io.Writer, tested_mutant: *const Tested) Io.Writer.Error!void {
+        const mutant = &tested_mutant.mutant;
+        try w.print("{s} {s}:{d}:", .{ switch (tested_mutant.verdict) {
+            .killed => "KILLED",
+            .survived => "SURVIVED",
+            .timeout => "TIMED-OUT",
+            .compile_error => unreachable,
+        }, mutant.file, mutant.line });
+        try failure_record.writeTextEscaped(w, mutant.kind);
+        try w.writeAll(": `");
+        try failure_record.writeTextEscaped(w, mutant.original);
+        try w.writeAll("` -> `");
+        try failure_record.writeTextEscaped(w, mutant.mutated);
+        try w.print("` (mutant {d}, column {d}, in ", .{ mutant.id, mutant.col });
+        try failure_record.writeTextEscaped(w, mutant.fn_name);
+        try w.writeAll(")\n");
     }
 
     fn writeJson(report: *const Report, w: *Io.Writer) Io.Writer.Error!void {
@@ -408,7 +440,28 @@ pub const Report = struct {
             try failure_record.writeJsonString(w, survivor.mutated);
             try w.writeByte('}');
         }
-        try w.writeAll("]}\n");
+        try w.print("],\"mode\":\"{s}\"", .{if (report.mutants == null) "source" else "compiled"});
+        if (report.mutants) |mutants| {
+            try w.writeAll(",\"mutants\":[");
+            for (mutants, 0..) |*tested_mutant, index| {
+                const mutant = &tested_mutant.mutant;
+                if (index > 0) try w.writeByte(',');
+                try w.print("{{\"id\":{d},\"verdict\":\"{t}\",\"line\":{d},\"column\":{d}", .{
+                    mutant.id, tested_mutant.verdict, mutant.line, mutant.col,
+                });
+                for ([_][2][]const u8{
+                    .{ "file", mutant.file },       .{ "function", mutant.fn_name },
+                    .{ "kind", mutant.kind },       .{ "original", mutant.original },
+                    .{ "mutated", mutant.mutated },
+                }) |field| {
+                    try w.print(",\"{s}\":", .{field[0]});
+                    try failure_record.writeJsonString(w, field[1]);
+                }
+                try w.writeByte('}');
+            }
+            try w.writeByte(']');
+        }
+        try w.writeAll("}\n");
     }
 };
 
@@ -419,7 +472,7 @@ pub const CommandFailure = struct {
     buffers: [2][MAX_FAILURE_OUTPUT_BYTES]u8 = undefined,
     lens: [2]usize = .{ 0, 0 },
 
-    fn record(
+    pub fn record(
         failure: *CommandFailure,
         term: std.process.Child.Term,
         captures: *const [2]runner.Capture,
@@ -455,25 +508,31 @@ pub const Options = struct {
     timeout_ms: u32 = runner.DEFAULT_TIMEOUT_MS,
     /// Directory that paths are relative to and the command runs in.
     dir: Io.Dir = .cwd(),
+    /// Environment for a test binary with mutants. Without one, the source is
+    /// always rewritten.
+    environ: ?*const std.process.Environ.Map = null,
     /// When set to true by a signal handler, the run stops and restores.
     interrupt: ?*const std.atomic.Value(bool) = null,
     /// Receives the path being processed, for error messages.
     current_path: ?*[]const u8 = null,
     /// Receives the mutation being tested, for error messages.
     current_mutation: ?*?Mutation = null,
-    /// Receives the details of `error.CommandNotExecutable` and
-    /// `error.CommandTerminated`.
+    /// Receives the details of `error.CommandNotExecutable`,
+    /// `error.CommandTerminated` and `error.MutantCompileFailed`.
     command_failure: ?*CommandFailure = null,
 };
 
-const SourceFile = struct {
+pub const SourceFile = struct {
     path: []const u8,
     original: [:0]const u8,
+    /// Mutations on the changed lines, including those beyond the budget.
+    found: u32 = 0,
     mutations: []const Mutation,
 };
 
-/// Runs the command once unmodified, which must pass even when there is nothing
-/// to mutate, then once per mutant. Every file holds its original bytes when
+/// Tests the mutants of the compiler if it makes them, which changes no file, and
+/// rewrites the source otherwise. That runs the command once unmodified, which must
+/// pass even when there is nothing to mutate, then once per mutant. Every file holds its original bytes when
 /// this returns, whether or not it returns an error, with two exceptions:
 /// `error.RestoreFailed`, and `error.RestoreConflict` when the file was edited
 /// while a mutant ran. The edited file is then left alone and may still contain
@@ -492,6 +551,13 @@ pub fn run(gpa: Allocator, io: Io, options: Options) !Report {
     var scratch: std.heap.ArenaAllocator = .init(gpa);
     defer scratch.deinit();
     const files = try plan(scratch.allocator(), io, options, budget, &report.generated);
+
+    if (try compiled_mutants.compile(gpa, scratch.allocator(), io, &options, files)) |compiled| {
+        var program = compiled;
+        defer program.deinit(io);
+        try runCompiled(gpa, io, &options, &program, budget, &report);
+        return report;
+    }
 
     switch (try runCommand(gpa, io, options)) {
         .survived => {},
@@ -513,6 +579,42 @@ pub fn run(gpa: Allocator, io: Io, options: Options) !Report {
     }
     report.survivors = survivors.items;
     return report;
+}
+
+/// Runs the binary without a mutant, which must pass, and then once for each mutant.
+fn runCompiled(gpa: Allocator, io: Io, options: *const Options, program: *compiled_mutants.Program, budget: u32, report: *Report) !void {
+    const baseline = try program.run(gpa, io, options, 0) orelse return error.BaselineTimeout;
+    if (!baseline.success()) return error.BaselineFailed;
+
+    const arena = report.arena.allocator();
+    report.generated = @intCast(program.mutants.len);
+    const selected = program.mutants[0..@min(program.mutants.len, budget)];
+    const tested = try arena.alloc(Tested, selected.len);
+    var survivors: std.ArrayList(Survivor) = .empty;
+    for (selected, tested) |mutant, *result| {
+        if (options.current_path) |current| current.* = mutant.file;
+        const verdict: Verdict = if (try program.run(gpa, io, options, mutant.id)) |term| switch (term) {
+            .exited => |code| if (code == 0) .survived else .killed,
+            .signal => .killed,
+            .stopped, .unknown => return error.CommandTerminated,
+        } else .timeout;
+        report.counts.getPtr(verdict).* += 1;
+        // INVARIANT: The manifest is gone when the report is written.
+        var kept = mutant;
+        inline for (.{ "file", "fn_name", "kind", "original", "mutated" }) |field| {
+            @field(kept, field) = try arena.dupe(u8, @field(mutant, field));
+        }
+        result.* = .{ .mutant = kept, .verdict = verdict };
+        if (verdict == .survived) try survivors.append(arena, .{
+            .path = kept.file,
+            .line = kept.line,
+            .column = kept.col,
+            .original = kept.original,
+            .mutated = kept.mutated,
+        });
+    }
+    report.survivors = survivors.items;
+    report.mutants = tested;
 }
 
 /// Loads each distinct file once and selects its mutations within the budget.
@@ -542,7 +644,7 @@ fn plan(
         );
         try checkRanges(source, range.path, options.ranges);
         var mutations: std.ArrayList(Mutation) = .empty;
-        generated.* += try generate(
+        const found = try generate(
             arena,
             source,
             range.path,
@@ -550,10 +652,12 @@ fn plan(
             remaining,
             &mutations,
         );
+        generated.* += found;
         remaining -= mutations.items.len;
         try files.append(arena, .{
             .path = range.path,
             .original = source,
+            .found = found,
             .mutations = mutations.items,
         });
     }
@@ -662,9 +766,35 @@ fn runCommand(gpa: Allocator, io: Io, options: Options) !Verdict {
     // the time limit holds even if the command redirects its own output.
     const script = try std.mem.concat(gpa, u8, &.{ "(\n", options.command, "\n)\nexit $?\n" });
     defer gpa.free(script);
+    var captures: [2]runner.Capture = .{ .{}, .{} };
+    defer for (&captures) |*capture| capture.deinit(gpa);
+    const term = try execute(gpa, io, &options, &.{ "/bin/sh", "-c", script }, null, &captures) orelse return .timeout;
+    if (term.success()) return .survived;
+    // INVARIANT: Checked first: a broken command may still print compiler diagnostics.
+    checkTerm(term) catch |err| {
+        if (options.command_failure) |failure| failure.record(term, &captures);
+        return err;
+    };
+    for (&captures) |*capture| {
+        if (hasCompileError(capture.tail())) return .compile_error;
+    }
+    return .killed;
+}
+
+/// Runs a program within the time limit, and keeps the end of its standard output and
+/// standard error. Null when the time is up. A null `environ` is that of this process.
+pub fn execute(
+    gpa: Allocator,
+    io: Io,
+    options: *const Options,
+    argv: []const []const u8,
+    environ: ?*const std.process.Environ.Map,
+    captures: *[2]runner.Capture,
+) !?std.process.Child.Term {
     var child = try std.process.spawn(io, .{
-        .argv = &.{ "/bin/sh", "-c", script },
+        .argv = argv,
         .cwd = .{ .dir = options.dir },
+        .environ_map = environ,
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
@@ -677,32 +807,19 @@ fn runCommand(gpa: Allocator, io: Io, options: Options) !Verdict {
     var output: Io.File.MultiReader = undefined;
     output.init(gpa, io, streams.toStreams(), &.{ child.stdout.?, child.stderr.? });
     defer output.deinit();
-    var captures: [2]runner.Capture = .{ .{}, .{} };
-    defer for (&captures) |*capture| capture.deinit(gpa);
 
     const limits: runner.Limits = .after(io, options.timeout_ms, options.interrupt);
     while (runner.fill(io, &output, &limits)) |_| {
-        for (&captures, 0..) |*capture, index| {
+        for (captures, 0..) |*capture, index| {
             try capture.absorb(gpa, output.reader(index));
         }
     } else |err| switch (err) {
         error.EndOfStream => {},
-        error.Timeout => return .timeout,
+        error.Timeout => return null,
         else => |e| return e,
     }
     try output.checkAnyError();
-
-    const term = try child.wait(io);
-    if (term.success()) return .survived;
-    // Checked first: a broken command may still print compiler diagnostics.
-    checkTerm(term) catch |err| {
-        if (options.command_failure) |failure| failure.record(term, &captures);
-        return err;
-    };
-    for (&captures) |*capture| {
-        if (hasCompileError(capture.tail())) return .compile_error;
-    }
-    return .killed;
+    return try child.wait(io);
 }
 
 /// Shells exit with 126 when a command cannot be executed and with 127 when it

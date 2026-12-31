@@ -21,9 +21,7 @@ const MAX_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
 /// that only passes them on to `zig test` keeps them all, since it can change the directory.
 pub fn expand(arena: Allocator, io: Io, dir: Io.Dir, argv: []const []const u8) (Allocator.Error || Io.Cancelable)![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
-    const program = if (argv.len > 0) std.fs.path.basename(argv[0]) else "";
-    const is_zig_test = argv.len > 1 and std.mem.eql(u8, argv[1], "test") and
-        (std.mem.eql(u8, program, "zig") or std.mem.eql(u8, program, "zig.exe"));
+    const is_zig_test = isZigTest(argv);
     for (argv, 0..) |word, i| {
         const before = if (i > 0) argv[i - 1] else "";
         const bytes: ?[]const u8 = if (!is_zig_test or word.len == 0 or word[0] != '@' or std.mem.eql(u8, before, option)) null else dir.readFileAlloc(io, word[1..], arena, .limited(MAX_RESPONSE_BYTES)) catch |err| switch (err) {
@@ -39,8 +37,12 @@ pub fn expand(arena: Allocator, io: Io, dir: Io.Dir, argv: []const []const u8) (
     return out.items;
 }
 
-fn isZigTest(before: []const u8, word: []const u8) bool {
-    return std.mem.eql(u8, word, "test") and std.mem.startsWith(u8, std.fs.path.basename(before), "zig");
+/// Whether a command is `zig test` itself. Any other can change the directory or the
+/// arguments before it starts one.
+fn isZigTest(argv: []const []const u8) bool {
+    if (argv.len < 2 or !std.mem.eql(u8, argv[1], "test")) return false;
+    const program = std.fs.path.basename(argv[0]);
+    return std.mem.eql(u8, program, "zig") or std.mem.eql(u8, program, "zig.exe");
 }
 
 /// The filters in the arguments of a command.
@@ -50,7 +52,7 @@ pub const Filters = struct {
     /// Whether some filter is only known to the shell that runs the command, or can be in a
     /// response file that is not read.
     is_open: bool = false,
-    /// Whether the command is `zig test` itself, and not a script or a build.
+    /// Whether the command is `zig test` itself, and not a wrapper, a script or a build.
     is_direct: bool = false,
 
     fn assertInvariants(self: *const Filters) void {
@@ -60,16 +62,15 @@ pub const Filters = struct {
     pub fn read(arena: Allocator, argv: []const []const u8) Allocator.Error!Filters {
         var self: Filters = .{};
         defer self.assertInvariants();
-        var is_zig_test = false;
+        const is_zig_test = isZigTest(argv);
         var i: usize = 0;
         while (i < argv.len) : (i += 1) {
-            is_zig_test = is_zig_test or (i > 0 and isZigTest(argv[i - 1], argv[i]));
             if (!std.mem.eql(u8, argv[i], option)) {
                 try self.readShell(arena, argv[i], 0);
                 continue;
             }
             self.is_present = true;
-            self.is_direct = self.is_direct or is_zig_test;
+            self.is_direct = is_zig_test;
             i += 1;
             if (i < argv.len) try self.texts.append(arena, argv[i]) else self.is_open = true;
         }
@@ -597,7 +598,10 @@ test "filters are read from arguments and from shell commands" {
     const Case = struct { []const []const u8, []const []const u8, bool, bool };
     for ([_]Case{
         .{ &.{ "zig", "test", "a.zig", option, "it adds" }, &.{"it adds"}, false, true },
-        .{ &.{ "env", "/opt/zig-0.17.1/zig", "test", option, "a", option, "b" }, &.{ "a", "b" }, false, true },
+        .{ &.{ "/opt/zig-0.17.1/zig", "test", option, "a", option, "b" }, &.{ "a", "b" }, false, true },
+        .{ &.{ "env", "/opt/zig-0.17.1/zig", "test", option, "a", option, "b" }, &.{ "a", "b" }, false, false },
+        .{ &.{ "env", "zig", "test", "@args.rsp", option, "true" }, &.{"true"}, true, false },
+        .{ &.{ "zig-wrapper", "test", option, "a" }, &.{"a"}, false, false },
         .{ &.{ "zig", "test", option }, &.{}, true, true },
         .{ &.{ "zig", "build", "test", "--", option, "a" }, &.{"a"}, false, false },
         .{ &.{ "sh", "-c", "zig test a.zig " ++ option ++ " 'it adds' 2>&1" }, &.{"it adds"}, false, false },

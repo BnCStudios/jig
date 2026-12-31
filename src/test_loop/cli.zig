@@ -45,14 +45,18 @@ const usage =
     \\  --force   run even if a pass is recorded
     \\
     \\  With --test-filter in <test-cmd>, some test that ran has to have the filter in its
-    \\  name. A `zig test` that does not show one is an error. A script or a build is one
-    \\  only when its output shows that no such test ran; when that is not clear, its pass is
-    \\  not recorded. A filter that only build.zig sees is not checked.
+    \\  name. A `zig test` started directly that does not show one is an error. A wrapper, a
+    \\  script or a build is one only when its output shows that no such test ran; when that
+    \\  is not clear, its pass is not recorded. A filter that only build.zig sees is not checked.
     \\
     \\  A pass is not recorded either when the output shows a failed test, or when an
     \\  @<file> in <test-cmd> is not read.
     \\
     \\run runs every test with <text> in its name, each in a process of its own.
+    \\
+    \\witness compiles a plain `zig test` once when the compiler has --emit-mutants=, and
+    \\picks each mutant with ZIG_MUTANT_ID. Otherwise it rewrites the source and runs
+    \\<test-cmd> for each mutant.
     \\
     \\exit status:
     \\  cached exits like <test-cmd>, or with 0 when it is skipped. Otherwise:
@@ -90,6 +94,7 @@ const Witness = struct {
     max_mutations: u32,
     timeout_ms: u32,
     format: Format,
+    environ: ?*const std.process.Environ.Map = null,
 };
 
 const Cached = struct {
@@ -324,7 +329,9 @@ fn dispatch(init: std.process.Init, out: *Io.Writer) !u8 {
             return runMatching(init.gpa, init.io, request, out, &stderr.interface);
         },
         .run_one => |options| return runOne(init.gpa, init.io, options, out),
-        .witness => |options| {
+        .witness => |request| {
+            var options = request;
+            options.environ = init.environ_map;
             var buffer: [1024]u8 = undefined;
             var stderr = Io.File.stderr().writerStreaming(init.io, &buffer);
             defer stderr.interface.flush() catch {};
@@ -858,6 +865,7 @@ fn checkMutants(
         .command = request.command,
         .max_mutations = request.max_mutations,
         .timeout_ms = request.timeout_ms,
+        .environ = request.environ,
         .interrupt = &interrupt_flag,
         .current_path = &current_path,
         .current_mutation = &current_mutation,
@@ -871,6 +879,14 @@ fn checkMutants(
             error.BaselineTimeout => try errors.print(
                 "ztest: the test command exceeds --timeout-ms before any mutation\n",
                 .{},
+            ),
+            error.MutantCompileFailed => {
+                try errors.print("ztest: the tests do not compile with mutants ({f})\n", .{failure.term});
+                try failure.writeOutput(errors);
+            },
+            error.InvalidManifest, error.UnsupportedManifestVersion => try errors.print(
+                "ztest: cannot use the mutants that the compiler wrote: {t}\n",
+                .{err},
             ),
             error.RestoreFailed => try errors.print(
                 "ztest: COULD NOT RESTORE {s}: it may still contain a mutation\n",
@@ -1373,6 +1389,26 @@ test "cached does not record a zig test whose response file a shell passes on" {
     for (0..2) |_| try tree.expectRun(&args, exit_ok, "pass not recorded: an @<file> argument");
 }
 
+test "cached keeps the exit status when a wrapper starts a filtered zig test" {
+    var tree: CachedTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const arena = tree.arena.allocator();
+    const bin = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const script = "#!/bin/sh\nif [ \"$1\" = env ]; then echo '.{{ .version = \"1.0.0\", .zig_exe = \"{s}/zig\", .lib_dir = \"/usr\" }}'; fi\n";
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "zig", .data = try arena.print(script, .{bin}) });
+    try tmp.dir.setFilePermissions(testing.io, "zig", .fromMode(0o755), .{});
+    try tree.environ.put("PATH", try arena.print("{s}:/usr/bin:/bin", .{bin}));
+    try tree.write("args.rsp", "a.zig --test-no-exec");
+    const wrapped = [_][:0]const u8{ "cached", "--", "env", "zig", "test", "@args.rsp", "--test-filter", "true" };
+    for (0..2) |_| try tree.expectRun(&wrapped, exit_ok, "pass not recorded: the output does not show");
+    const zig = try arena.dupeSentinel(u8, try arena.print("{s}/zig", .{bin}), 0);
+    const direct = [_][:0]const u8{ "cached", "--", zig, "test", "@args.rsp", "--test-filter", "true" };
+    for (0..2) |_| try tree.expectRun(&direct, exit_error, "this is no pass: the output does not show");
+}
+
 test "cached does not wait for what a filtered command leaves behind" {
     var tree: CachedTree = undefined;
     try tree.init();
@@ -1547,6 +1583,48 @@ test "a command that breaks on a mutant is reported and exits with an error" {
         }
         var buffer: [64]u8 = undefined;
         try testing.expectEqualStrings(source, try tmp.dir.readFile(testing.io, "a.zig", &buffer));
+    }
+}
+
+test "witness runs the mutants of the compiler, and reports a manifest it cannot use" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const path = try arena.print(".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.zig", .data = "const ok = 1 == 1;\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "zig", .data = try arena.print(
+        \\#!/bin/sh
+        \\if [ "$2" = --help ]; then echo "  --emit-mutants=[path]"; exit 0; fi
+        \\for arg; do case $arg in
+        \\--emit-mutants=*) cp {s}/manifest.zon "${{arg#*=}}";;
+        \\-femit-bin=*) printf '#!/bin/sh\nexit "$ZIG_MUTANT_ID"\n' > "${{arg#*=}}"; chmod +x "${{arg#*=}}";;
+        \\esac; done
+        \\
+    , .{path}) });
+    try tmp.dir.setFilePermissions(testing.io, "zig", .fromMode(0o755), .{});
+    var environ = try testing.environ.createMap(testing.allocator);
+    defer environ.deinit();
+    const range = try arena.dupeSentinel(u8, try arena.print("{s}/a.zig:1", .{path}), 0);
+    const command = try arena.dupeSentinel(u8, try arena.print("{s}/zig test {s}/a.zig", .{ path, path }), 0);
+    const Case = struct { []const u8, u8, []const u8, []const u8 };
+    for ([_]Case{
+        .{ "1", exit_ok, "a.zig:1:cmp_eq_ne: `==` -> `!=`", "" },
+        .{ "2", exit_error, "", "cannot use the mutants that the compiler wrote: UnsupportedManifestVersion" },
+    }) |case| {
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "manifest.zon", .data = try arena.print(
+            ".{{ .version = {s}, .env_var = \"ZIG_MUTANT_ID\", .mutants = .{{.{{ .id = 1, .file = \"{s}/a.zig\", .line = 1, .col = 14, " ++
+                ".fn_name = \"ok\", .kind = \"cmp_eq_ne\", .original = \"==\", .mutated = \"!=\" }}}} }}",
+            .{ case[0], path },
+        ) });
+        var parsed = try parse(&.{ "witness", "--range", range, "--cmd", command });
+        parsed.witness.environ = &environ;
+        var out: Io.Writer.Allocating = .init(arena);
+        var errors: Io.Writer.Allocating = .init(arena);
+        try testing.expectEqual(case[1], try checkMutants(testing.allocator, testing.io, parsed.witness, &out.writer, &errors.writer));
+        try testing.expect(std.mem.find(u8, out.written(), case[2]) != null);
+        try testing.expect(std.mem.find(u8, errors.written(), case[3]) != null);
     }
 }
 
