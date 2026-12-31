@@ -69,6 +69,13 @@ pub const Limits = struct {
         const flag = limits.interrupt orelse return false;
         return flag.load(.acquire);
     }
+
+    /// The time left, or the limit that was reached.
+    fn remaining(limits: *const Limits, io: Io) error{ Timeout, Interrupted }!Io.Duration {
+        if (limits.interrupted()) return error.Interrupted;
+        const left = Io.Clock.awake.now(io).durationTo(limits.deadline);
+        return if (left.nanoseconds > 0) left else error.Timeout;
+    }
 };
 
 pub const FillError = Io.File.MultiReader.FillError || error{Interrupted};
@@ -94,29 +101,60 @@ pub fn fill(io: Io, reader: *Io.File.MultiReader, limits: *const Limits) FillErr
 pub const WaitError = Io.Cancelable || error{ Timeout, Interrupted, WaitFailed };
 
 /// Like `Child.wait`, but a child that still runs when a limit is reached is left to the
-/// caller.
+/// caller. A limit wins over an exit that is only seen after it was reached.
 pub fn wait(io: Io, child: *std.process.Child, limits: *const Limits) WaitError!std.process.Child.Term {
-    const posix = std.posix;
     var step_ms: i64 = 1;
     while (true) {
-        var status: if (builtin.link_libc) c_int else i32 = undefined;
-        const rc = posix.system.waitpid(child.id.?, &status, posix.W.NOHANG);
-        const err = posix.errno(rc);
-        if (err != .INTR and (err != .SUCCESS or rc != 0)) {
-            // INVARIANT: The process is gone, so its id must not be used again.
-            child.id = null;
-            for ([_]*?Io.File{ &child.stdin, &child.stdout, &child.stderr }) |stream| {
-                if (stream.*) |file| file.close(io);
-                stream.* = null;
-            }
-            return if (err == .SUCCESS) Io.Threaded.statusToTerm(@bitCast(status)) else error.WaitFailed;
+        // INVARIANT: Checked before the child is reaped, so that the caller can still stop its group.
+        const remaining = try limits.remaining(io);
+        const reaped = reap(child.id.?);
+        const running = if (reaped) |term| term == null else |_| false;
+        if (running) {
+            try io.sleep(.{ .nanoseconds = @min(remaining.nanoseconds, step_ms * std.time.ns_per_ms) }, .awake);
+            step_ms = @min(2 * step_ms, POLL_SLICE_MS);
+            continue;
         }
-        if (limits.interrupted()) return error.Interrupted;
-        const remaining = Io.Clock.awake.now(io).durationTo(limits.deadline);
-        if (remaining.nanoseconds <= 0) return error.Timeout;
-        try io.sleep(.{ .nanoseconds = @min(remaining.nanoseconds, step_ms * std.time.ns_per_ms) }, .awake);
-        step_ms = @min(2 * step_ms, POLL_SLICE_MS);
+        // INVARIANT: The process is gone, so its id must not be used again.
+        child.id = null;
+        for ([_]*?Io.File{ &child.stdin, &child.stdout, &child.stderr }) |stream| {
+            if (stream.*) |file| file.close(io);
+            stream.* = null;
+        }
+        const term = try reaped;
+        // INVARIANT: A limit reached between the first check and the reaping wins too.
+        _ = try limits.remaining(io);
+        return term.?;
     }
+}
+
+/// Reaps a child that has ended. Null while it still runs.
+fn reap(id: std.posix.pid_t) error{WaitFailed}!?std.process.Child.Term {
+    const linux = std.os.linux;
+    // ABI: Newer 32-bit Linux targets such as riscv32 have no wait4, which waitpid needs.
+    if (builtin.os.tag == .linux and !@hasField(linux.SYS, "wait4")) {
+        var info: linux.siginfo_t = undefined;
+        info.code = 0;
+        switch (linux.errno(linux.waitid(.PID, id, &info, linux.W.EXITED | linux.W.NOHANG, null))) {
+            .SUCCESS => {},
+            .INTR => return null,
+            else => return error.WaitFailed,
+        }
+        if (info.code == 0) return null;
+        const status: u32 = @bitCast(info.fields.common.second.sigchld.status);
+        return switch (@as(linux.CLD, @fromBackingInt(@intCast(info.code)))) {
+            .EXITED => .{ .exited = @truncate(status) },
+            .KILLED, .DUMPED => .{ .signal = @fromBackingInt(@intCast(status)) },
+            else => .{ .unknown = status },
+        };
+    }
+    const posix = std.posix;
+    var status: if (builtin.link_libc) c_int else i32 = undefined;
+    const rc = posix.system.waitpid(id, &status, posix.W.NOHANG);
+    return switch (posix.errno(rc)) {
+        .SUCCESS => if (rc == 0) null else Io.Threaded.statusToTerm(@bitCast(status)),
+        .INTR => null,
+        else => error.WaitFailed,
+    };
 }
 
 /// Keeps the tail of a stream in bounded memory.
@@ -615,6 +653,38 @@ test "failure description extracts string blocks and panics" {
     try testing.expectEqualStrings("two", failed.actual.?);
     const crashed = describeFailure("t", .{ .status = .crash }, "thread 1 panic: boom\n", 0, "r");
     try testing.expectEqualStrings("panic: boom", crashed.actual.?);
+}
+
+test "a limit wins over a child that has already ended" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    const interrupt: std.atomic.Value(bool) = .init(true);
+    const later = Io.Clock.awake.now(io).addDuration(.fromSeconds(60));
+    const cases = [_]struct { limits: Limits, expected: WaitError!u8 }{
+        .{ .limits = .{ .deadline = .{ .nanoseconds = 0 } }, .expected = error.Timeout },
+        .{ .limits = .{ .deadline = later, .interrupt = &interrupt }, .expected = error.Interrupted },
+        .{ .limits = .{ .deadline = later }, .expected = 3 },
+    };
+    for (cases) |case| {
+        var child = try std.process.spawn(io, .{
+            .argv = &.{ "/bin/sh", "-c", "exit 3" },
+            .stdin = .ignore,
+            .stdout = .pipe,
+            .stderr = .ignore,
+            .pgid = 0,
+        });
+        defer terminate(&child, io, .group);
+        var buffer: [1]u8 = undefined;
+        var reader = child.stdout.?.reader(io, &buffer);
+        _ = try reader.interface.discardRemaining();
+        try io.sleep(.fromMilliseconds(20), .awake);
+        if (case.expected) |code| {
+            const term = try wait(io, &child, &case.limits);
+            try testing.expectEqual(std.process.Child.Term{ .exited = code }, term);
+        } else |err| {
+            try testing.expectError(err, wait(io, &child, &case.limits));
+        }
+    }
 }
 
 test "session lists and dispatches a test in this binary" {
