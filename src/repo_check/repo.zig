@@ -4,6 +4,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Environ = std.process.Environ;
+const fixits = @import("../edit/fixits.zig");
 const rules = @import("check.zig");
 
 /// Largest text file read. A larger one is an error, since a file that is not read
@@ -122,6 +123,38 @@ pub fn checkRepo(gpa: Allocator, io: Io, arena: Allocator, settings: *const Sett
         };
     };
     return .{ .files = files.len, .findings = checker.findings.items };
+}
+
+pub const Fixes = struct {
+    places: usize,
+    files: usize,
+    /// What changes. Null when a term that may not be printed could be in it.
+    diff: ?[]const u8,
+    is_cut: bool,
+};
+
+/// Repairs what has a safe repair in the tracked files of the working tree, or only
+/// says what it would do. A file that is not there is left out. Writes to `log` why it could not.
+pub fn fix(gpa: Allocator, io: Io, arena: Allocator, settings: *const Settings, is_dry_run: bool, log: *Io.Writer) !Fixes {
+    const top_line = try git(gpa, io, arena, settings, settings.dir, &.{ "rev-parse", "--show-toplevel" }, log);
+    const top = std.mem.cutSuffix(u8, top_line, "\n") orelse top_line;
+    const tracked = try parseListing(arena, try git(gpa, io, arena, settings, top, &.{ "ls-files", "-s", "-z" }, log));
+    var root = try Io.Dir.cwd().openDir(io, top, .{});
+    defer root.close(io);
+    var file_paths: std.ArrayList([]const u8) = .empty;
+    for (tracked) |entry| if (entry.file.mode == .regular or entry.file.mode == .executable) try file_paths.append(arena, entry.file.path);
+
+    const is_blind = settings.rules.is_value_blind;
+    const plan = try fixits.plan(gpa, arena, io, root, file_paths.items, settings.rules.fixits());
+    for (plan.skipped) |skipped| try log.print("repo-check: not looked at for repairs: {s}: {s}\n", .{ if (is_blind) "a file" else skipped.path, skipped.reason });
+    var result: Fixes = .{ .places = plan.edits, .files = plan.changes.len, .diff = null, .is_cut = false };
+    if (is_dry_run) {
+        if (!is_blind) result.diff, result.is_cut = try plan.preview(arena, "");
+        return result;
+    }
+    const failure = try plan.commit(arena, io, root) orelse return result;
+    try log.print("repo-check: cannot repair {s}: {t}; {d} files stay repaired\n", .{ if (is_blind) "a file" else plan.changes[failure.index].path, failure.cause, failure.stuck.len });
+    return error.NotRepaired;
 }
 
 /// Where the contents of tracked files come from, which is the same for every rule.

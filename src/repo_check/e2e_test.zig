@@ -307,6 +307,99 @@ test "json has a summary and every finding" {
     try testing.expectEqual(1, report.findings[0].line);
 }
 
+test "diagnostics are one JSON object on each line, with the bytes to replace" {
+    const f: *Fixture = try .init();
+    defer f.deinit();
+    const text = "a \u{2014} b\u{2013}\r\nc \nd\r\n";
+    try f.write("a.txt", text);
+    const result = try f.check(&.{ "--diagnostics-format=json", "--max-readme-bytes", "1" });
+    try testing.expectEqual(1, result.code);
+    try testing.expect(std.mem.endsWith(u8, result.stderr, "repo-check: 8 files, 6 findings\n"));
+    const Diagnostic = struct {
+        file: []const u8,
+        line: ?usize,
+        col: ?usize,
+        rule: []const u8,
+        message: []const u8,
+        fixit: ?struct { start: usize, end: usize, replacement: []const u8 } = null,
+    };
+    const Wanted = struct { usize, usize, []const u8, usize, usize, []const u8 };
+    const wanted = [_]Wanted{
+        .{ 1, 3, "dash", 2, 5, "-" },                 .{ 1, 8, "dash", 7, 10, "-" }, .{ 1, 11, "crlf", 10, 11, "" },
+        .{ 2, 2, "trailing_whitespace", 13, 14, "" }, .{ 3, 2, "crlf", 16, 17, "" },
+    };
+    var lines = std.mem.tokenizeScalar(u8, result.stdout, '\n');
+    const whole = try std.json.parseFromSliceLeaky(Diagnostic, f.arena.allocator(), lines.next().?, .{});
+    try testing.expectEqualStrings("README.md", whole.file);
+    try testing.expectEqualStrings("readme_size", whole.rule);
+    try testing.expect(whole.line == null and whole.col == null and whole.fixit == null);
+    for (wanted) |want| {
+        const have = try std.json.parseFromSliceLeaky(Diagnostic, f.arena.allocator(), lines.next().?, .{});
+        errdefer std.debug.print("{s}", .{result.stdout});
+        try testing.expectEqualStrings("a.txt", have.file);
+        try testing.expectEqualDeep(want, Wanted{ have.line.?, have.col.?, have.rule, have.fixit.?.start, have.fixit.?.end, have.fixit.?.replacement });
+        try testing.expect(have.message.len > 0);
+    }
+    try testing.expectEqual(null, lines.next());
+}
+
+test "repairs are shown first, and made only with --fix" {
+    const f: *Fixture = try .init();
+    defer f.deinit();
+    const io = testing.io;
+    const text = "a \u{2014} b\r\nc \n";
+    const script = "echo \u{2013} \r\n";
+    const image = "\x89PNG \r\n\x00\u{2014}";
+    try f.write("a.txt", text);
+    try f.write("run.bat", script);
+    try f.write("logo.png", image);
+    try f.write("a.md", "one  \ntwo\n");
+    try f.write("b.c", "// hack \n");
+    try f.track();
+    try f.writeOutside("repo/untracked.txt", text);
+
+    const preview = try f.check(&.{"--fix-dry-run"});
+    try testing.expectEqual(1, preview.code);
+    for ([_][]const u8{ "a.txt:1: em dash", "+++ b/a.txt\n", "+a - b\n", "would fix 6 places in 3 files\n" }) |part| {
+        errdefer std.debug.print("{s}", .{preview.stdout});
+        try testing.expect(std.mem.find(u8, preview.stdout, part) != null);
+    }
+    const Contents = [2][]const u8;
+    const arena = f.arena.allocator();
+    for ([_]Contents{ .{ "a.txt", text }, .{ "run.bat", script }, .{ "b.c", "// hack \n" } }) |file| {
+        try testing.expectEqualStrings(file[1], try f.tmp.dir.readFileAlloc(io, try std.mem.concat(arena, u8, &.{ "repo/", file[0] }), arena, .limited(64)));
+    }
+
+    try f.expect(1, &.{"--fix"},
+        \\b.c:1: comment announces a workaround; fix the cause
+        \\repo-check: fixed 6 places in 3 files
+        \\repo-check: 12 files, 1 findings
+        \\
+    );
+    for ([_]Contents{
+        .{ "a.txt", "a - b\nc\n" }, .{ "run.bat", "echo -\r\n" }, .{ "logo.png", image }, .{ "a.md", "one  \ntwo\n" }, .{ "b.c", "// hack\n" }, .{ "untracked.txt", text },
+    }) |file| {
+        errdefer std.debug.print("{s}\n", .{file[0]});
+        try testing.expectEqualStrings(file[1], try f.tmp.dir.readFileAlloc(io, try std.mem.concat(arena, u8, &.{ "repo/", file[0] }), arena, .limited(64)));
+    }
+    const again = try f.check(&.{ "--fix", "--diagnostics-format=json" });
+    try testing.expectEqual(1, again.code);
+    try testing.expect(std.mem.find(u8, again.stderr, "fixed 0 places in 0 files\n") != null);
+}
+
+test "a preview does not print a line with a hidden term" {
+    const f: *Fixture = try .init();
+    defer f.deinit();
+    try f.writeOutside("terms", "zebra\n");
+    try f.write("a.txt", "my zebra secret \n");
+    const result = try f.check(&.{ "--fix-dry-run", "--denylist", "../terms", "--value-blind" });
+    try testing.expectEqual(1, result.code);
+    try testing.expect(std.mem.find(u8, result.stdout, "would fix 1 places in 1 files\n") != null);
+    for ([_][]const u8{ result.stdout, result.stderr }) |output| {
+        for ([_][]const u8{ "zebra", "secret" }) |word| try testing.expectEqual(null, std.mem.find(u8, output, word));
+    }
+}
+
 test "a repo with a build.zig is held to more, unless that is turned off" {
     const f: *Fixture = try .init();
     defer f.deinit();

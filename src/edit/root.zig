@@ -13,6 +13,7 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 
 pub const commit = @import("commit.zig");
 pub const diff = @import("diff.zig");
+pub const fixits = @import("fixits.zig");
 pub const paths = @import("paths.zig");
 pub const plan = @import("plan.zig");
 
@@ -276,6 +277,7 @@ const Reader = struct {
 test {
     _ = commit;
     _ = diff;
+    _ = fixits;
     _ = paths;
     _ = plan;
 }

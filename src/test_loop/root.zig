@@ -4,6 +4,7 @@
 pub const cache = @import("cache.zig");
 pub const compiled_mutants = @import("compiled_mutants.zig");
 pub const compiler = @import("compiler.zig");
+pub const diff_opt = @import("diff_opt.zig");
 pub const failure_record = @import("failure_record.zig");
 pub const filter_evidence = @import("filter_evidence.zig");
 pub const framed = @import("framed.zig");
@@ -18,6 +19,7 @@ test {
     _ = cache;
     _ = compiled_mutants;
     _ = compiler;
+    _ = diff_opt;
     _ = failure_record;
     _ = filter_evidence;
     _ = framed;

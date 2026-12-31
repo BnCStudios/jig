@@ -4,6 +4,7 @@
 //! or the input could not be used. Only 0 is a pass.
 
 const std = @import("std");
+const fixit = @import("../fixit.zig");
 const repo_check = @import("root.zig");
 const rules = repo_check.check;
 const Allocator = std.mem.Allocator;
@@ -15,8 +16,8 @@ const usage =
     \\usage: repo-check [options] [DIR]
     \\
     \\Checks the files that git tracks in the repo around DIR (default: .): line ends,
-    \\hooks, files that every public repo needs, sizes, links, dashes, workaround
-    \\comments, and earned comments. It works for any language.
+    \\hooks, files that every public repo needs, sizes, links, dashes, spaces at the end
+    \\of a line, workaround comments, and earned comments. It works for any language.
     \\
     \\Three line comments in a row are the header of a tuned kernel, and what they name
     \\has to be there, in tracked files:
@@ -36,6 +37,7 @@ const usage =
     \\  --no-oss             do not ask for LICENSE, SECURITY.md, .gitattributes and hooks
     \\  --allow-docs         allow docs/ and .ouroboros/
     \\  --allow-dashes       allow en and em dashes
+    \\  --allow-trailing-whitespace  allow spaces and tabs at the end of a line
     \\  --max-readme-bytes N largest README.md (default: 15360)
     \\  --max-agents-bytes N largest AGENTS.md (default: 6144)
     \\
@@ -50,7 +52,18 @@ const usage =
     \\  --earned-comments-added  only check added lines in git diff for earned comments
     \\  --allow-unearned-comments  do not enforce the earned-comments rule
     \\
+    \\  --fix                repair the working tree first, and then check it: en and em dashes
+    \\                       become -, CRLF becomes LF, and spaces and tabs at the end of a line
+    \\                       go, also in strings. Left as they are: CRLF in .bat, .cmd and .ps1,
+    \\                       spaces in .md, .csv, .tsv, .patch, .diff and lines of Zig strings,
+    \\                       binary files, and all that an --allow option allows
+    \\  --fix-dry-run        only show these repairs, as places and as a diff
+    \\
     \\  --format text|json   output format (default: text)
+    \\  --diagnostics-format=json  print one JSON object on each line for each finding instead:
+    \\                       file, line, col, rule, message, and fixit when it has a repair,
+    \\                       which replaces the bytes from start up to end of the file. line and
+    \\                       col are null when they are not known. The summary goes to stderr
     \\  --help               show this message
     \\
 ;
@@ -62,6 +75,9 @@ const Arguments = struct {
     format: Format = .text,
     denylist: ?[]const u8 = null,
     zig: []const u8 = "zig",
+    /// One object for each finding, and nothing else on stdout.
+    has_ndjson: bool = false,
+    fix: enum { none, dry_run, apply } = .none,
     has_fmt: bool = false,
     is_staged: bool = false,
     is_help: bool = false,
@@ -75,6 +91,7 @@ const Arguments = struct {
             .{ "--no-oss", &self.options.has_oss, false },
             .{ "--allow-docs", &self.options.allow_docs, true },
             .{ "--allow-dashes", &self.options.allow_dashes, true },
+            .{ "--allow-trailing-whitespace", &self.options.allow_trailing_whitespace, true },
             .{ "--value-blind", &self.options.is_value_blind, true },
             .{ "--skip-zig", &self.options.skip_zig, true },
             .{ "--check-zig-fmt", &self.has_fmt, true },
@@ -98,6 +115,13 @@ const Arguments = struct {
                 self.denylist = try value(args, &index);
             } else if (std.mem.eql(u8, arg, "--zig")) {
                 self.zig = try value(args, &index);
+            } else if (std.mem.eql(u8, arg, "--fix") or std.mem.eql(u8, arg, "--fix-dry-run")) {
+                if (self.fix != .none) return error.Usage;
+                self.fix = if (std.mem.eql(u8, arg, "--fix")) .apply else .dry_run;
+            } else if (std.mem.eql(u8, arg, "--diagnostics-format")) {
+                self.has_ndjson = try isJson(try value(args, &index));
+            } else if (std.mem.cutPrefix(u8, arg, "--diagnostics-format=")) |format| {
+                self.has_ndjson = try isJson(format);
             } else if (std.mem.eql(u8, arg, "--format")) {
                 self.format = std.meta.stringToEnum(Format, try value(args, &index)) orelse return error.Usage;
             } else {
@@ -105,9 +129,17 @@ const Arguments = struct {
                 self.dir = arg;
             }
         }
+        if (self.has_ndjson and self.format == .json) return error.Usage;
+        // INVARIANT: Repairs are for files on disk, and what is staged can differ from them.
+        if (self.fix != .none and self.is_staged) return error.Usage;
+        self.options.lists_fixits = self.has_ndjson or self.fix == .dry_run;
         // Somebody who asks for this expects a denylist to be read.
         if (self.options.is_value_blind and self.denylist == null and !self.is_help) return error.Usage;
         return self;
+    }
+
+    fn isJson(format: []const u8) error{Usage}!bool {
+        return (std.meta.stringToEnum(Format, format) orelse return error.Usage) == .json;
     }
 
     fn value(args: []const []const u8, index: *usize) error{Usage}![]const u8 {
@@ -146,33 +178,71 @@ pub fn main(init: std.process.Init) !u8 {
     if (arguments.dir != null) for (repo_check.repo.local_variables) |name| {
         _ = environ.swapRemove(name);
     };
-    const report = repo_check.repo.checkRepo(init.gpa, init.io, arena, &.{
+    const settings: repo_check.repo.Settings = .{
         .dir = arguments.dir orelse ".",
         .is_staged = arguments.is_staged,
         .rules = options,
         .fmt_zig = if (arguments.has_fmt) arguments.zig else null,
         .environ = &environ,
-    }, &stderr.interface) catch |err| {
+    };
+    const fixes: ?repo_check.repo.Fixes = if (arguments.fix == .none) null else repo_check.repo.fix(init.gpa, init.io, arena, &settings, arguments.fix == .dry_run, &stderr.interface) catch |err| {
         std.debug.print("repo-check: no result: {t}\n", .{err});
         return 2;
     };
-    switch (arguments.format) {
-        .text => try writeText(&report, &stdout.interface),
-        .json => try writeJson(&report, &stdout.interface),
+    const report = repo_check.repo.checkRepo(init.gpa, init.io, arena, &settings, &stderr.interface) catch |err| {
+        std.debug.print("repo-check: no result: {t}\n", .{err});
+        return 2;
+    };
+    if (arguments.has_ndjson) {
+        for (report.findings) |finding| try writeDiagnostic(&finding, &stdout.interface);
+        try writeSummary(&report, if (fixes) |*done| done else null, arguments.fix == .dry_run, &stderr.interface);
+    } else switch (arguments.format) {
+        .text => try writeText(&report, if (fixes) |*done| done else null, arguments.fix == .dry_run, &stdout.interface),
+        .json => {
+            try writeJson(arena, &report, &stdout.interface);
+            if (fixes) |*done| try writeFixes(done, arguments.fix == .dry_run, &stderr.interface);
+        },
     }
     try stdout.interface.flush();
     return if (report.findings.len == 0) 0 else 1;
 }
 
-fn writeText(report: *const repo_check.repo.Report, out: *Io.Writer) !void {
+fn writeText(report: *const repo_check.repo.Report, fixes: ?*const repo_check.repo.Fixes, is_dry_run: bool, out: *Io.Writer) !void {
     for (report.findings) |finding| try finding.write(out);
+    if (fixes) |done| if (done.diff) |diff| {
+        try out.writeAll(diff);
+        if (done.is_cut) try out.writeAll("repo-check: the diff goes on\n");
+    };
+    try writeSummary(report, fixes, is_dry_run, out);
+}
+
+fn writeSummary(report: *const repo_check.repo.Report, fixes: ?*const repo_check.repo.Fixes, is_dry_run: bool, out: *Io.Writer) !void {
+    if (fixes) |done| try writeFixes(done, is_dry_run, out);
     try out.print("repo-check: {d} files, {d} findings\n", .{ report.files, report.findings.len });
 }
 
-fn writeJson(report: *const repo_check.repo.Report, out: *Io.Writer) !void {
+fn writeFixes(fixes: *const repo_check.repo.Fixes, is_dry_run: bool, out: *Io.Writer) !void {
+    try out.print("repo-check: {s} {d} places in {d} files\n", .{ if (is_dry_run) "would fix" else "fixed", fixes.places, fixes.files });
+}
+
+fn writeDiagnostic(finding: *const rules.Finding, out: *Io.Writer) !void {
+    try (fixit.Diagnostic{
+        .file = finding.path,
+        .line = finding.line,
+        .col = finding.col,
+        .rule = @tagName(finding.rule),
+        .message = finding.message,
+        .fixit = finding.fixit,
+    }).write(out);
+}
+
+fn writeJson(arena: Allocator, report: *const repo_check.repo.Report, out: *Io.Writer) !void {
+    const Listed = struct { rule: rules.Rule, path: []const u8, line: ?usize, message: []const u8 };
+    const listed = try arena.alloc(Listed, report.findings.len);
+    for (listed, report.findings) |*to, from| to.* = .{ .rule = from.rule, .path = from.path, .line = from.line, .message = from.message };
     try std.json.Stringify.value(.{
         .summary = .{ .passed = report.findings.len == 0, .files = report.files, .findings = report.findings.len },
-        .findings = report.findings,
+        .findings = listed,
     }, .{}, out);
     try out.writeByte('\n');
 }
@@ -199,6 +269,22 @@ test "options are parsed, and anything else is an error" {
     }, full);
 
     for ([_][]const []const u8{ &.{"--denylist"}, &.{ "--denylist", "" }, &.{"--value-blind"}, &.{ "--format", "xml" }, &.{ "--max-readme-bytes", "-1" }, &.{"--strict"}, &.{ "a", "b" }, &.{""} }) |args| {
+        try testing.expectError(error.Usage, Arguments.parse(args));
+    }
+}
+
+test "options for repairs and diagnostics" {
+    for ([_][]const []const u8{ &.{"--diagnostics-format=json"}, &.{ "--diagnostics-format", "json" } }) |args| {
+        const parsed = try Arguments.parse(args);
+        try testing.expect(parsed.has_ndjson and parsed.options.lists_fixits);
+    }
+    const plain = try Arguments.parse(&.{ "--diagnostics-format=text", "--fix" });
+    try testing.expect(!plain.has_ndjson and !plain.options.lists_fixits);
+    try testing.expectEqual(.apply, plain.fix);
+    const preview = try Arguments.parse(&.{ "--fix-dry-run", "--allow-trailing-whitespace" });
+    try testing.expectEqual(.dry_run, preview.fix);
+    try testing.expect(preview.options.lists_fixits and preview.options.allow_trailing_whitespace);
+    for ([_][]const []const u8{ &.{ "--fix", "--fix-dry-run" }, &.{ "--fix", "--staged" }, &.{ "--staged", "--fix-dry-run" }, &.{"--diagnostics-format"}, &.{"--diagnostics-format=xml"}, &.{ "--diagnostics-format=json", "--format", "json" } }) |args| {
         try testing.expectError(error.Usage, Arguments.parse(args));
     }
 }

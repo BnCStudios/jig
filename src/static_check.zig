@@ -12,6 +12,7 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
 const Token = std.zig.Token;
+const fixit = @import("fixit.zig");
 
 /// Largest source file accepted, in bytes.
 pub const MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
@@ -36,6 +37,8 @@ pub const MAX_DIAGNOSTICS: usize = 16 * 1024;
 pub const MAX_REPORT_TEXT_BYTES: usize = 2 * 1024 * 1024;
 /// Longest subject kept with a diagnostic.
 pub const MAX_SUBJECT_BYTES: usize = 160;
+/// Longest message of a rule with its subject.
+const MAX_MESSAGE_BYTES: usize = 1024;
 
 pub const Severity = enum { warning, @"error" };
 
@@ -64,6 +67,11 @@ pub const Rule = enum {
     stateful_invariants,
     /// U+2014 anywhere in the source text, in every file.
     no_em_dash,
+    /// U+2013, a carriage return, and spaces or tabs at the end of a line. Only with
+    /// `Options.text_fixits`, and advisory, so that the output format changes no result.
+    no_en_dash,
+    crlf,
+    trailing_whitespace,
     /// A private container-level `@import` binding that nothing in the file refers to.
     /// Being named only by aliases that are themselves unused does not count as use;
     /// `_ = name;`, uses in tests, and `refAllDecls(@This())` in the same container do.
@@ -88,6 +96,9 @@ pub const Rule = enum {
             .no_env_flag => "no-env-flag",
             .stateful_invariants => "stateful-invariants",
             .no_em_dash => "no-em-dash",
+            .no_en_dash => "no-en-dash",
+            .crlf => "crlf",
+            .trailing_whitespace => "trailing-whitespace",
             .unused_import => "unused-import",
             .undeclared_authority => "undeclared-authority",
             .parse_error => "parse-error",
@@ -95,9 +106,17 @@ pub const Rule = enum {
         };
     }
 
-    /// Only the shape-based struct heuristic is advisory.
+    /// The shape-based struct heuristic and the rules of `Options.text_fixits` are advisory.
     pub fn severity(rule: Rule) Severity {
-        return if (rule == .stateful_invariants) .warning else .@"error";
+        return if (rule == .stateful_invariants or rule.isOptional()) .warning else .@"error";
+    }
+
+    /// Whether the rule has to be asked for.
+    fn isOptional(rule: Rule) bool {
+        return switch (rule) {
+            .no_en_dash, .crlf, .trailing_whitespace => true,
+            else => false,
+        };
     }
 };
 
@@ -131,6 +150,8 @@ pub const Options = struct {
     /// Exact names that are allowed all the same. For a program that has no
     /// options of its own, because it stands in for another one.
     allowed_env: []const []const u8 = &.{},
+    /// Also report the rules about text that only matter to somebody who repairs it.
+    text_fixits: bool = false,
 };
 
 pub const Source = struct {
@@ -150,6 +171,7 @@ pub const Diagnostic = struct {
     column: u32,
     message: []const u8,
     subject: []const u8,
+    fixit: ?fixit.Edit = null,
 
     pub fn writeText(self: Diagnostic, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         try writer.print("{s}:{d}:{d}: [{s}] {s}", .{
@@ -242,8 +264,11 @@ pub const Report = struct {
         try writer.print("{{\"files\":{d},\"errors\":{d},\"warnings\":{d},\"dropped\":{d},\"counts\":{{", .{
             self.files, self.countSeverity(.@"error"), self.countSeverity(.warning), self.dropped(),
         });
-        for (std.enums.values(Rule), 0..) |rule, i| {
-            if (i > 0) try writer.writeByte(',');
+        var has_count = false;
+        for (std.enums.values(Rule)) |rule| {
+            if (rule.isOptional() and self.count(rule) == 0) continue;
+            if (has_count) try writer.writeByte(',');
+            has_count = true;
             try writer.print("\"{s}\":{d}", .{ rule.id(), self.count(rule) });
         }
         try writer.writeAll("},\"diagnostics\":[");
@@ -260,6 +285,19 @@ pub const Report = struct {
             try writer.writeByte('}');
         }
         try writer.writeAll("]}\n");
+    }
+
+    /// Prints one JSON object on each line for each finding, and nothing else.
+    pub fn writeNdjson(self: *const Report, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        var buffer: [MAX_MESSAGE_BYTES]u8 = undefined;
+        for (self.diagnostics()) |d| try (fixit.Diagnostic{
+            .file = d.path,
+            .line = d.line,
+            .col = d.column,
+            .rule = d.rule.id(),
+            .message = if (d.subject.len == 0) d.message else std.fmt.bufPrint(&buffer, "{s}: {s}", .{ d.message, d.subject }) catch d.message,
+            .fixit = d.fixit,
+        }).write(writer);
     }
 
     /// Copies `bytes` into the text pool, or returns null when it is full.
@@ -341,7 +379,7 @@ pub fn checkSource(
     const path = report.intern(source.path);
 
     if (source.text.len > MAX_SOURCE_BYTES) return addOversized(path, report);
-    if (options.rules.no_em_dash) checkEmDash(source.text, path, report);
+    checkText(source.text, path, options, report);
 
     var tokens: Ast.TokenList = .empty;
     defer tokens.deinit(gpa);
@@ -610,21 +648,27 @@ fn clipUtf8(bytes: []const u8, limit: usize) []const u8 {
     return bytes[0..end];
 }
 
-fn checkEmDash(text: []const u8, path: ?[]const u8, report: *Report) void {
-    const needle = "\u{2014}";
-    var line: u32 = 1;
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    while (lines.next()) |content| : (line += 1) {
-        var from: usize = 0;
-        while (std.mem.findPos(u8, content, from, needle)) |at| : (from = at + needle.len) {
-            report.add(
-                .no_em_dash,
-                path,
-                .{ .line = line, .column = @intCast(at + 1) },
-                "em dash U+2014 in source; use '-' or ':'",
-                "",
-            );
-        }
+fn checkText(text: []const u8, path: ?[]const u8, options: Options, report: *Report) void {
+    if (!options.rules.no_em_dash and !options.text_fixits) return;
+    var scanner: fixit.Scanner = .init(text, .{ .has_crlf = options.text_fixits, .has_trailing_whitespace = options.text_fixits, .is_zig = true });
+    while (scanner.next()) |found| {
+        const rule: Rule, const message = switch (found.kind) {
+            .em_dash => .{ .no_em_dash, "em dash U+2014 in source; use '-' or ':'" },
+            .en_dash => .{ .no_en_dash, "en dash U+2013 in source; use '-'" },
+            .crlf => .{ .crlf, "line ends with CRLF; use LF" },
+            .trailing_whitespace => .{ .trailing_whitespace, "spaces or tabs at the end of the line" },
+        };
+        if (!(if (rule == .no_em_dash) options.rules.no_em_dash else options.text_fixits)) continue;
+        report.counts[@backingInt(rule)] += 1;
+        report.store(.{
+            .rule = rule,
+            .path = path orelse continue,
+            .line = @intCast(found.line),
+            .column = @intCast(found.col),
+            .message = message,
+            .subject = "",
+            .fixit = found.edit,
+        });
     }
 }
 
@@ -3057,6 +3101,33 @@ test "no-em-dash reports every occurrence with its column, in every file" {
     try std.testing.expectEqual(2, report.diagnostics()[0].line);
     try std.testing.expectEqual(6, report.diagnostics()[0].column);
     try std.testing.expectEqual(11, report.diagnostics()[1].column);
+}
+
+test "text problems are listed with their repair only when asked for, and are no error" {
+    const gpa = std.testing.allocator;
+    const text = "// a \u{2013} b\r\nconst a = 1; \n// \u{2014}\n";
+    var plain = try Report.init(gpa);
+    defer plain.deinit(gpa);
+    try checkSource(gpa, .{ .path = "a.zig", .text = text }, .{}, &plain);
+    try std.testing.expectEqual(1, plain.total());
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try plain.writeJson(&out.writer);
+    try std.testing.expectEqual(null, std.mem.find(u8, out.written(), "crlf"));
+
+    var report = try Report.init(gpa);
+    defer report.deinit(gpa);
+    try checkSource(gpa, .{ .path = "a.zig", .text = text }, .{ .text_fixits = true }, &report);
+    const Wanted = struct { Rule, u32, u32, usize, usize };
+    for ([_]Wanted{ .{ .no_en_dash, 1, 6, 5, 8 }, .{ .crlf, 1, 11, 10, 11 }, .{ .trailing_whitespace, 2, 13, 24, 25 }, .{ .no_em_dash, 3, 4, 29, 32 } }, report.diagnostics()) |want, d| {
+        try std.testing.expectEqualDeep(want, Wanted{ d.rule, d.line, d.column, d.fixit.?.start, d.fixit.?.end });
+    }
+    try std.testing.expectEqual(3, report.countSeverity(.warning));
+    try std.testing.expectEqual(1, report.countSeverity(.@"error"));
+    out.clearRetainingCapacity();
+    try report.writeNdjson(&out.writer);
+    try std.testing.expectStringStartsWith(out.written(), "{\"file\":\"a.zig\",\"line\":1,\"col\":6,\"rule\":\"no-en-dash\",\"message\":\"en dash U+2013 in source; use '-'\",\"fixit\":{\"start\":5,\"end\":8,\"replacement\":\"-\"}}\n");
+    try std.testing.expectEqual(4, std.mem.countScalar(u8, out.written(), '\n'));
 }
 
 test "each rule can be switched off" {

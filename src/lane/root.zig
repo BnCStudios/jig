@@ -12,6 +12,7 @@ pub const config = @import("config.zig");
 pub const contract = @import("contract.zig");
 pub const driver = @import("driver.zig");
 pub const git = @import("git.zig");
+pub const hint_cache = @import("hint_cache.zig");
 pub const manage = @import("manage.zig");
 pub const output = @import("output.zig");
 pub const place = @import("place.zig");
@@ -32,6 +33,7 @@ test {
     _ = contract;
     _ = driver;
     _ = git;
+    _ = hint_cache;
     _ = manage;
     _ = output;
     _ = place;
