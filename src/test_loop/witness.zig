@@ -819,7 +819,11 @@ pub fn execute(
         else => |e| return e,
     }
     try output.checkAnyError();
-    return try child.wait(io);
+    // INVARIANT: A program can close its outputs long before it ends, so the limits still hold.
+    return runner.wait(io, &child, &limits) catch |err| switch (err) {
+        error.Timeout => null,
+        else => |e| e,
+    };
 }
 
 /// Shells exit with 126 when a command cannot be executed and with 127 when it

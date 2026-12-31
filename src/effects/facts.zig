@@ -9,13 +9,14 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const Zoir = std.zig.Zoir;
+const zon = @import("zon.zig");
 
 pub const MAX_BYTES: usize = 256 * 1024 * 1024;
-const MAX_DEPTH: usize = 64;
+const MAX_DEPTH = zon.MAX_DEPTH;
 
 pub const Format = enum { text, json };
 
-pub const ParseError = Allocator.Error || error{ InvalidFacts, FactsTooDeep };
+pub const ParseError = Allocator.Error || error{ InvalidFacts, FactsTooDeep, NumberTooLarge };
 
 /// Reads JSON when the first byte says so, and ZON otherwise.
 pub fn parse(arena: Allocator, source: [:0]const u8) ParseError!Value {
@@ -32,6 +33,10 @@ pub fn parse(arena: Allocator, source: [:0]const u8) ParseError!Value {
 }
 
 fn parseZon(arena: Allocator, source: [:0]const u8) ParseError!Value {
+    zon.check(source) catch |err| return switch (err) {
+        error.InvalidZon => error.InvalidFacts,
+        error.ZonTooDeep => error.FactsTooDeep,
+    };
     const tree: std.zig.Ast = try .parse(arena, source, .{ .mode = .zon });
     if (tree.errors.len > 0) return error.InvalidFacts;
     const zoir = try std.zig.ZonGen.generate(arena, tree, .{});
@@ -52,7 +57,12 @@ fn fromZoir(arena: Allocator, zoir: *const Zoir, index: Zoir.Node.Index, depth: 
             .small => |small| .{ .integer = small },
             .big => |big| if (big.toInt(i64)) |small| .{ .integer = small } else |_| .{ .number_string = try big.toStringAlloc(arena, 10, .lower) },
         },
-        .float_literal => |float| .{ .float = @floatCast(float) },
+        .float_literal => |float| {
+            const narrow: f64 = @floatCast(float);
+            // INVARIANT: JSON has no way to write an infinity.
+            if (!std.math.isFinite(narrow)) return error.NumberTooLarge;
+            return .{ .float = narrow };
+        },
         .char_literal => |char| .{ .integer = char },
         .enum_literal => |name| .{ .string = name.get(zoir) },
         .string_literal => |text| .{ .string = text },
@@ -204,4 +214,25 @@ test "broken and too deep facts are errors" {
         for (0..MAX_DEPTH + 1) |_| try source.appendSlice(arena, brackets[1]);
         try testing.expectError(error.FactsTooDeep, parse(arena, try source.toOwnedSliceSentinel(arena, 0)));
     }
+}
+
+test "deeply nested ZON is an error, and no stack overflow" {
+    for ([_]usize{ 7_000, 20_000, 50_000 }) |levels| {
+        const source = try zon.nested(testing.allocator, levels);
+        defer testing.allocator.free(source);
+        try testing.expectError(error.FactsTooDeep, parse(testing.failing_allocator, source));
+        @memset(source, '-');
+        try testing.expectError(error.InvalidFacts, parse(testing.failing_allocator, source));
+    }
+}
+
+test "a number is never written as an infinity" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    for ([_][:0]const u8{ ".{ .n = 1e400 }", ".{ .n = -1e400 }", ".{ .n = 1e5000 }" }) |source| {
+        try testing.expectError(error.NumberTooLarge, parse(arena_state.allocator(), source));
+    }
+    const largest = try parse(arena_state.allocator(), ".{ .n = 1.7976931348623157e308 }");
+    try testing.expectEqual(std.math.floatMax(f64), largest.object.get("n").?.float);
+    try expectWritten("{\"n\": 1e400}", .json, "{\n  \"n\": 1e400\n}\n");
 }

@@ -9,12 +9,16 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Environ = std.process.Environ;
 const probe = @import("../effects/probe.zig");
+const zon = @import("../effects/zon.zig");
 const runner = @import("runner.zig");
 const witness = @import("witness.zig");
 
 const MAX_HELP_BYTES: usize = 1024 * 1024;
 const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
 const manifest_version: u32 = 1;
+/// Version 1 has no other. Under another name the tests would run with whatever mutant
+/// the caller has set.
+const manifest_env_var = "ZIG_MUTANT_ID";
 /// Where the compiler puts what it makes, so projects ignore it already.
 const tmp_parent = ".zig-cache/tmp";
 
@@ -135,6 +139,7 @@ fn hasMutants(arena: Allocator, io: Io, options: *const witness.Options, zig: []
 }
 
 fn parseManifest(gpa: Allocator, arena: Allocator, source: [:0]const u8) !Manifest {
+    zon.check(source) catch return error.InvalidManifest;
     var diagnostics: std.zon.parse.Diagnostics = undefined;
     const manifest = std.zon.parse.fromSlice(Manifest, .{
         .gpa = gpa,
@@ -147,19 +152,13 @@ fn parseManifest(gpa: Allocator, arena: Allocator, source: [:0]const u8) !Manife
         error.ParseZon => return error.InvalidManifest,
     };
     if (manifest.version != manifest_version) return error.UnsupportedManifestVersion;
-    if (!isVariable(manifest.env_var)) return error.InvalidManifest;
+    if (!std.mem.eql(u8, manifest.env_var, manifest_env_var)) return error.InvalidManifest;
     var ids: std.AutoHashMapUnmanaged(u32, void) = .empty;
     for (manifest.mutants) |mutant| {
         // INVARIANT: 0 is the baseline, and a shared id would give one verdict to two mutants.
         if (mutant.id == 0 or (try ids.getOrPut(arena, mutant.id)).found_existing) return error.InvalidManifest;
     }
     return manifest;
-}
-
-fn isVariable(name: []const u8) bool {
-    if (name.len == 0 or std.ascii.isDigit(name[0])) return false;
-    for (name) |byte| if (!std.ascii.isAlphanumeric(byte) and byte != '_') return false;
-    return true;
 }
 
 /// The mutants on lines of `ranges`, by id. The compiler may spell paths from the root
@@ -267,24 +266,34 @@ fn manifestSource(comptime version: []const u8, comptime env_var: []const u8, co
     return text ++ "} }";
 }
 
-test "a manifest needs a known version, a variable and ids of its own" {
+test "a manifest needs a known version, the variable of that version and ids of its own" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const good = try parseManifest(testing.allocator, arena, manifestSource("1", "ZIG_MUTANT_ID", &.{ "1", "2" }));
     try testing.expectEqual(2, good.mutants.len);
     try testing.expectEqualDeep(Mutant{ .id = 2, .file = "a.zig", .line = 1, .col = 2, .fn_name = "f", .kind = "k", .original = "<", .mutated = "<=" }, good.mutants[1]);
-    try testing.expectEqual(0, (try parseManifest(testing.allocator, arena, manifestSource("1", "X", &.{}))).mutants.len);
+    try testing.expectEqual(0, (try parseManifest(testing.allocator, arena, manifestSource("1", "ZIG_MUTANT_ID", &.{}))).mutants.len);
     const Case = struct { anyerror, [:0]const u8 };
     for ([_]Case{
         .{ error.UnsupportedManifestVersion, manifestSource("2", "X", &.{"1"}) },
         .{ error.InvalidManifest, manifestSource("1", "", &.{"1"}) },
         .{ error.InvalidManifest, manifestSource("1", "A=B", &.{"1"}) },
-        .{ error.InvalidManifest, manifestSource("1", "X", &.{"0"}) },
-        .{ error.InvalidManifest, manifestSource("1", "X", &.{ "3", "3" }) },
+        .{ error.InvalidManifest, manifestSource("1", "CI", &.{"1"}) },
+        .{ error.InvalidManifest, manifestSource("1", "zig_mutant_id", &.{"1"}) },
+        .{ error.InvalidManifest, manifestSource("1", "ZIG_MUTANT_ID", &.{"0"}) },
+        .{ error.InvalidManifest, manifestSource("1", "ZIG_MUTANT_ID", &.{ "3", "3" }) },
         .{ error.InvalidManifest, ".{ .version = 1 }" },
         .{ error.InvalidManifest, "" },
     }) |case| try testing.expectError(case[0], parseManifest(testing.allocator, arena, case[1]));
+}
+
+test "a deeply nested manifest is an error, and no stack overflow" {
+    for ([_]usize{ 7_000, 20_000, 50_000 }) |levels| {
+        const source = try zon.nested(testing.allocator, levels);
+        defer testing.allocator.free(source);
+        try testing.expectError(error.InvalidManifest, parseManifest(testing.failing_allocator, testing.failing_allocator, source));
+    }
 }
 
 test "mutants are selected by line, for any spelling of a path" {
@@ -461,6 +470,41 @@ test "a mutant that ends the tests by a signal is killed" {
     var report = try mock.run(.{ .ranges = Mock.all, .command = "./zig test a.zig" });
     defer report.deinit();
     try testing.expectEqual(3, report.counts.get(.killed));
+}
+
+test "a mutant that closes its output is still held to the time limit" {
+    for ([_][]const u8{ "exec >/dev/null 2>&1", "exec >&- 2>&-" }) |close| {
+        var mock: Mock = undefined;
+        var buffer: [128]u8 = undefined;
+        try mock.init(Mock.with_flag, Mock.good_manifest, try std.fmt.bufPrint(&buffer, "[ $ZIG_MUTANT_ID = 0 ] && exit 0; {s}; sleep 30; exit 1", .{close}));
+        defer mock.deinit();
+        const begin = Io.Clock.awake.now(testing.io);
+        var report = try mock.run(.{ .ranges = Mock.all, .command = "./zig test a.zig", .timeout_ms = 1_000, .max_mutations = 1 });
+        defer report.deinit();
+        try testing.expectEqual(1, report.counts.get(.timeout));
+        try testing.expect(begin.durationTo(Io.Clock.awake.now(testing.io)).toSeconds() < 20);
+    }
+}
+
+test "a mutant that closes its output and ends in time has its own verdict" {
+    var mock: Mock = undefined;
+    try mock.init(Mock.with_flag, Mock.good_manifest, "[ $ZIG_MUTANT_ID = 0 ] && exit 0; exec >&- 2>&-; sleep 0.2; [ $ZIG_MUTANT_ID = 2 ]");
+    defer mock.deinit();
+    var report = try mock.run(.{ .ranges = Mock.all, .command = "./zig test a.zig" });
+    defer report.deinit();
+    try testing.expectEqual(2, report.counts.get(.killed));
+    try testing.expectEqual(1, report.counts.get(.survived));
+}
+
+test "a manifest cannot leave a mutant of the caller live" {
+    const manifest = comptime manifestSource("1", "CI", &.{"1"});
+    var mock: Mock = undefined;
+    try mock.init(Mock.with_flag, manifest, Mock.good_tests);
+    defer mock.deinit();
+    try mock.environ.put("ZIG_MUTANT_ID", "42");
+    try testing.expectError(error.InvalidManifest, mock.run(.{ .ranges = Mock.all, .command = "./zig test a.zig" }));
+    try testing.expectError(error.FileNotFound, mock.tmp.dir.access(testing.io, "runs", .{}));
+    try mock.expectClean();
 }
 
 test "a binary that fails without a mutant proves nothing" {

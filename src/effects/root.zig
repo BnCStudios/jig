@@ -9,9 +9,12 @@ pub const facts = @import("facts.zig");
 pub const lockfile = @import("lockfile.zig");
 /// Whether a compiler can emit effects, mutants and facts.
 pub const probe = @import("probe.zig");
+/// Bounds ZON before the standard library parses it.
+pub const zon = @import("zon.zig");
 
 test {
     _ = facts;
     _ = lockfile;
     _ = probe;
+    _ = zon;
 }

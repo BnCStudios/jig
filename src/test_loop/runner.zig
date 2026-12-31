@@ -3,6 +3,7 @@
 //! test by index needs no recompilation, unlike `--test-filter`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Message = std.zig.Server.Message;
@@ -87,6 +88,34 @@ pub fn fill(io: Io, reader: *Io.File.MultiReader, limits: *const Limits) FillErr
             else => |e| return e,
         };
         return;
+    }
+}
+
+pub const WaitError = Io.Cancelable || error{ Timeout, Interrupted, WaitFailed };
+
+/// Like `Child.wait`, but a child that still runs when a limit is reached is left to the
+/// caller.
+pub fn wait(io: Io, child: *std.process.Child, limits: *const Limits) WaitError!std.process.Child.Term {
+    const posix = std.posix;
+    var step_ms: i64 = 1;
+    while (true) {
+        var status: if (builtin.link_libc) c_int else i32 = undefined;
+        const rc = posix.system.waitpid(child.id.?, &status, posix.W.NOHANG);
+        const err = posix.errno(rc);
+        if (err != .INTR and (err != .SUCCESS or rc != 0)) {
+            // INVARIANT: The process is gone, so its id must not be used again.
+            child.id = null;
+            for ([_]*?Io.File{ &child.stdin, &child.stdout, &child.stderr }) |stream| {
+                if (stream.*) |file| file.close(io);
+                stream.* = null;
+            }
+            return if (err == .SUCCESS) Io.Threaded.statusToTerm(@bitCast(status)) else error.WaitFailed;
+        }
+        if (limits.interrupted()) return error.Interrupted;
+        const remaining = Io.Clock.awake.now(io).durationTo(limits.deadline);
+        if (remaining.nanoseconds <= 0) return error.Timeout;
+        try io.sleep(.{ .nanoseconds = @min(remaining.nanoseconds, step_ms * std.time.ns_per_ms) }, .awake);
+        step_ms = @min(2 * step_ms, POLL_SLICE_MS);
     }
 }
 
