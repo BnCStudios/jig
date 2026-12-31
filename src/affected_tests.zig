@@ -18,6 +18,7 @@ const Allocator = std.mem.Allocator;
 const Dir = std.Io.Dir;
 const Io = std.Io;
 const Sha256 = std.crypto.hash.sha2.Sha256;
+const hashField = @import("test_loop/framed.zig").hashField;
 const Writer = std.Io.Writer;
 const assert = std.debug.assert;
 
@@ -1148,14 +1149,6 @@ pub const Graph = struct {
 
 fn isGeneratedDirectory(name: []const u8) bool {
     return name[0] == '.' or std.mem.eql(u8, name, "zig-out") or std.mem.eql(u8, name, "zig-pkg");
-}
-
-/// Length-prefixed, so adjacent fields cannot be confused.
-fn hashField(hasher: *Sha256, bytes: []const u8) void {
-    var len: [8]u8 = undefined;
-    std.mem.writeInt(u64, &len, bytes.len, .little);
-    hasher.update(&len);
-    hasher.update(bytes);
 }
 
 pub const Action = enum { run, skip };

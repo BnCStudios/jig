@@ -3,6 +3,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
+const kernel = @import("kernel.zig");
+const steps_ns = @import("steps.zig");
 
 pub const DEFAULT_MAX_README_BYTES: usize = 15360;
 pub const DEFAULT_MAX_AGENTS_BYTES: usize = 6144;
@@ -66,6 +68,8 @@ pub const Rule = enum {
     denylist,
     stale_release_tag,
     stale_repo_owner,
+    kernel_reference,
+    build_step,
 };
 
 pub const Finding = struct {
@@ -102,22 +106,54 @@ pub const Checker = struct {
     arena: Allocator,
     options: Options,
     files: []const File,
-    /// Every file, and every directory that leads to one.
-    paths: std.StringHashMapUnmanaged(void) = .empty,
+    /// Every file, and every directory that leads to one, which has no mode.
+    paths: std.StringHashMapUnmanaged(?Mode) = .empty,
     findings: std.ArrayList(Finding) = .empty,
     manifest_version: ?[]const u8 = null,
     readme_refs: std.ArrayList(TagRef) = .empty,
+    claims: std.ArrayList(kernel.Claim) = .empty,
+    commands: std.ArrayList(steps_ns.Command) = .empty,
+    steps: steps_ns.Steps,
+    /// Files to read again, for each reason in the order in which they turned up.
+    build_scripts: Queue = .{},
+    claimed_files: Queue = .{},
+    /// What could not be decided, and is no finding.
+    notes: std.ArrayList([]const u8) = .empty,
 
     const TagRef = struct {
         line: usize,
         version: []const u8,
     };
 
+    const Queue = struct {
+        paths: std.StringArrayHashMapUnmanaged(void) = .empty,
+        next: usize = 0,
+
+        fn take(queue: *Queue) ?[]const u8 {
+            if (queue.next == queue.paths.count()) return null;
+            defer queue.next += 1;
+            return queue.paths.keys()[queue.next];
+        }
+    };
+
+    /// A tracked file that other files say something about.
+    pub const Lookup = struct {
+        path: []const u8,
+        reason: enum { build_script, claims },
+    };
+
     pub fn init(arena: Allocator, files: []const File, options: Options) Allocator.Error!Checker {
-        var self: Checker = .{ .arena = arena, .options = options, .files = files };
+        var self: Checker = .{ .arena = arena, .options = options, .files = files, .steps = .{ .arena = arena } };
         for (files) |file| {
             var path = file.path;
-            while (!(try self.paths.getOrPut(arena, path)).found_existing) path = std.fs.path.dirnamePosix(path) orelse break;
+            var mode: ?Mode = file.mode;
+            while (true) {
+                const entry = try self.paths.getOrPut(arena, path);
+                if (entry.found_existing) break;
+                entry.value_ptr.* = mode;
+                mode = null;
+                path = std.fs.path.dirnamePosix(path) orelse break;
+            }
         }
         return self;
     }
@@ -125,6 +161,12 @@ pub const Checker = struct {
     /// Whether the rules about Zig apply.
     pub fn hasZig(self: *const Checker) bool {
         return !self.options.skip_zig and self.paths.contains("build.zig");
+    }
+
+    /// Whether `path` is a tracked file with contents of its own.
+    fn isFile(self: *const Checker, path: []const u8) bool {
+        const mode = self.paths.get(path) orelse return false;
+        return mode == .regular or mode == .executable;
     }
 
     pub fn add(self: *Checker, rule: Rule, path: []const u8, line: ?usize, comptime format: []const u8, args: anytype) Allocator.Error!void {
@@ -201,13 +243,90 @@ pub const Checker = struct {
             try self.checkLinks(path, bytes);
             try self.collectReadmeTags(bytes);
         }
+        if (self.hasZig() and (is_readme or std.mem.eql(u8, path, "AGENTS.md"))) {
+            try steps_ns.collectCommands(self.arena, path, bytes, &self.commands);
+            if (self.commands.items.len > 0) try self.queueScript("build.zig");
+        }
         if (self.options.origin_slug) |slug| try self.checkStaleOwner(path, bytes, slug);
         if (self.options.has_oss and std.mem.eql(u8, path, ".gitattributes")) try self.checkAttributes(path, bytes);
         if (self.hasZig() and std.mem.eql(u8, path, "build.zig.zon")) try self.checkZigVersion(path, bytes);
     }
 
-    /// Runs cross-file rules after every tracked file has been inspected.
+    /// After every tracked file has been inspected, the next one to pass to `inspect`.
+    pub fn nextLookup(self: *Checker) ?Lookup {
+        if (self.build_scripts.take()) |path| return .{ .path = path, .reason = .build_script };
+        if (self.claimed_files.take()) |path| return .{ .path = path, .reason = .claims };
+        return null;
+    }
+
+    pub fn inspect(self: *Checker, gpa: Allocator, lookup: *const Lookup, bytes: []const u8) Allocator.Error!void {
+        switch (lookup.reason) {
+            .build_script => {
+                var imports: std.ArrayList([]const u8) = .empty;
+                try self.steps.addScript(lookup.path, bytes, &imports);
+                for (imports.items) |path| try self.queueScript(path);
+            },
+            .claims => try self.checkClaims(gpa, lookup.path, bytes),
+        }
+    }
+
+    fn queueScript(self: *Checker, path: []const u8) Allocator.Error!void {
+        if (self.isFile(path)) {
+            try self.build_scripts.paths.put(self.arena, path, {});
+        } else self.steps.is_open = true;
+    }
+
+    fn addClaims(self: *Checker, path: []const u8, line: usize, claims: []const kernel.Claim) Allocator.Error!void {
+        for (claims) |found| {
+            var claim = found;
+            claim.path = path;
+            claim.line += line;
+            claim.target_path = try self.arena.dupe(u8, found.target_path);
+            claim.name = try self.arena.dupe(u8, found.name);
+            if (!self.isFile(claim.target_path)) {
+                try self.add(.kernel_reference, path, claim.line, "{t} of a kernel is in a file that is not tracked: {s}", .{ claim.kind, claim.target_path });
+                continue;
+            }
+            try self.claims.append(self.arena, claim);
+            try self.claimed_files.paths.put(self.arena, claim.target_path, {});
+        }
+    }
+
+    fn checkClaims(self: *Checker, gpa: Allocator, path: []const u8, bytes: []const u8) Allocator.Error!void {
+        const source: kernel.Source = if (self.hasZig() and std.mem.endsWith(u8, path, ".zig"))
+            try .initZig(gpa, self.arena, path, bytes)
+        else
+            .{ .text = try codeOf(self.arena, path, bytes) };
+        for (self.claims.items) |*claim| {
+            if (!std.mem.eql(u8, claim.target_path, path)) continue;
+            switch (source.find(claim)) {
+                .found => {},
+                .missing => try self.add(.kernel_reference, claim.path, claim.line, "{s} has no {t} '{s}'", .{ path, claim.kind, claim.name }),
+                .unparsable => try self.add(.kernel_reference, claim.path, claim.line, "{s} cannot be parsed, so its {t} '{s}' is not proved", .{ path, claim.kind, claim.name }),
+            }
+        }
+    }
+
+    fn checkSteps(self: *Checker) Allocator.Error!void {
+        if (self.commands.items.len > 0) try self.steps.resolve();
+        for (self.commands.items) |*command| switch (self.steps.find(command.step)) {
+            .found => {},
+            .missing => {
+                const near = self.steps.nearest(command.step);
+                if (near.count > 0) {
+                    try self.add(.build_step, command.path, command.line, "build.zig has no step '{s}'; did you mean '{s}'?", .{ command.step, near.slice()[0] });
+                } else try self.add(.build_step, command.path, command.line, "build.zig has no step '{s}'", .{command.step});
+            },
+            .unknown => try self.notes.append(self.arena, try self.hide(try self.arena.print(
+                "{s}:{d}: not checked: step '{s}' may come from a package or be named at run time",
+                .{ command.path, command.line, command.step },
+            ))),
+        };
+    }
+
+    /// Runs cross-file rules after every tracked file and lookup has been inspected.
     pub fn finish(self: *Checker) Allocator.Error!void {
+        try self.checkSteps();
         const version = self.manifest_version orelse return;
         for (self.readme_refs.items) |ref| {
             if (!std.mem.eql(u8, ref.version, version)) {
@@ -353,8 +472,23 @@ pub const Checker = struct {
                 continue;
             }
             if (trimmed.len > 0) in_file_header = false;
+            if (state == .code) if (kernel.parse(syntax.line, line, lines.rest)) |parsed| switch (parsed) {
+                .claims => |*claims| {
+                    try self.addClaims(path, lines.number, claims);
+                    for (1..kernel.LINE_COUNT) |_| _ = lines.next();
+                    in_earned_line_run = false;
+                    continue;
+                },
+                .incomplete => |line_count| if (enforce_earned and !in_earned_line_run) {
+                    const is_in_scope = for (0..line_count) |offset| {
+                        if (lineInRanges(lines.number + offset, added_ranges, self.options.earned_comments)) break true;
+                    } else false;
+                    if (is_in_scope) try self.add(.unearned_comment, path, lines.number, "incomplete header of a kernel; it takes 'Kernel: <description>', 'Reference: <path#symbol>' and 'Test: <path#test name>' on three lines", .{});
+                    continue;
+                },
+            };
             const was_in_block = state == .block;
-            const flags = syntax.scanComment(line, &state, lines.number, &in_earned_block, &in_earned_line_run);
+            const flags = syntax.scanComment(line, &state, lines.number, &in_earned_block, &in_earned_line_run, null);
             if (!was_in_block and !flags.saw_line_comment) in_earned_line_run = false;
             if (flags.workaround) {
                 try self.add(.workaround, path, lines.number, "comment announces a workaround; fix the cause", .{});
@@ -524,16 +658,16 @@ pub const Checker = struct {
     }
 };
 
-const Lines = struct {
+pub const Lines = struct {
     rest: std.mem.SplitIterator(u8, .scalar),
     /// Of the line that `next` returned last, from 1.
     number: usize = 0,
 
-    fn init(text: []const u8) Lines {
+    pub fn init(text: []const u8) Lines {
         return .{ .rest = std.mem.splitScalar(u8, text, '\n') };
     }
 
-    fn next(self: *Lines) ?[]const u8 {
+    pub fn next(self: *Lines) ?[]const u8 {
         const line = self.rest.next() orelse return null;
         self.number += 1;
         return line;
@@ -541,7 +675,7 @@ const Lines = struct {
 };
 
 /// The run of at least three backticks or tildes that `line` starts with, or "".
-fn fenceOf(line: []const u8) []const u8 {
+pub fn fenceOf(line: []const u8) []const u8 {
     if (line.len == 0 or (line[0] != '`' and line[0] != '~')) return "";
     const end = std.mem.findNone(u8, line, line[0..1]) orelse line.len;
     // Backticks later in the line make it code within a paragraph.
@@ -550,7 +684,7 @@ fn fenceOf(line: []const u8) []const u8 {
 }
 
 /// Where the code that starts at `start` ends, or its backticks when nothing ends it.
-fn endOfCode(line: []const u8, start: usize) usize {
+pub fn endOfCode(line: []const u8, start: usize) usize {
     const open = std.mem.findNonePos(u8, line, start, "`") orelse return line.len;
     var at = open;
     while (std.mem.findScalarPos(u8, line, at, '`')) |close| {
@@ -628,6 +762,21 @@ fn destination(text: []const u8) ?[]const u8 {
     return rest[0 .. std.mem.findAny(u8, rest, " \t") orelse rest.len];
 }
 
+/// `text` with spaces in place of its comments.
+fn codeOf(arena: Allocator, path: []const u8, text: []const u8) Allocator.Error![]const u8 {
+    const syntax = Syntax.of(path) orelse return text;
+    const code = try arena.dupe(u8, text);
+    var state: Syntax.State = .code;
+    var in_earned_block = false;
+    var in_earned_line_run = false;
+    var start: usize = 0;
+    var lines: Lines = .init(text);
+    while (lines.next()) |line| : (start += line.len + 1) {
+        _ = syntax.scanComment(line, &state, lines.number, &in_earned_block, &in_earned_line_run, code[start..][0..line.len]);
+    }
+    return code;
+}
+
 /// How the comments of a language look.
 const Syntax = struct {
     /// Starts a comment that ends with the line.
@@ -635,13 +784,27 @@ const Syntax = struct {
     block: ?struct { open: []const u8, close: []const u8 } = null,
     /// Quotes of strings that go over several lines.
     long_quotes: []const []const u8 = &.{},
+    hash_start: HashStart = .word,
+
+    /// Where a `#` outside of a string starts a comment.
+    const HashStart = enum {
+        /// Only after a space.
+        word,
+        /// Also after what ends a command. In `a#b`, `$#` and `${a#b}` it is text.
+        command,
+        /// Anywhere but in `#{`, since texts over several lines are not followed.
+        interpolated,
+        anywhere,
+    };
 
     /// What a line starts in.
     const State = union(enum) { code, block, string: []const u8 };
 
     const slash: Syntax = .{ .line = &.{"//"}, .block = .{ .open = "/*", .close = "*/" } };
     const hash: Syntax = .{ .line = &.{"#"} };
-    const python: Syntax = .{ .line = &.{"#"}, .long_quotes = &.{ "\"\"\"", "'''" } };
+    const shell: Syntax = .{ .line = &.{"#"}, .hash_start = .command };
+    const ruby: Syntax = .{ .line = &.{"#"}, .hash_start = .interpolated };
+    const python: Syntax = .{ .line = &.{"#"}, .hash_start = .anywhere, .long_quotes = &.{ "\"\"\"", "'''" } };
     const dash: Syntax = .{ .line = &.{"--"} };
     const semicolon: Syntax = .{ .line = &.{ ";", "#" } };
     const markup: Syntax = .{ .block = .{ .open = "<!--", .close = "-->" } };
@@ -657,7 +820,9 @@ const Syntax = struct {
         .{ .syntax = dash, .extensions = &.{ ".lua", ".luau", ".sql", ".hs", ".elm", ".adb", ".ads" } },
         .{ .syntax = semicolon, .extensions = &.{ ".ini", ".lisp", ".clj", ".el", ".scm" } },
         .{ .syntax = python, .extensions = &.{ ".py", ".pyi", ".toml" } },
-        .{ .syntax = hash, .extensions = &.{ ".rb", ".sh", ".bash", ".zsh", ".pl", ".yml", ".yaml", ".cmake", ".mk", ".ex", ".exs", ".r", ".jl", ".ps1" } },
+        .{ .syntax = hash, .extensions = &.{ ".yml", ".yaml", ".mk" } },
+        .{ .syntax = shell, .extensions = &.{ ".sh", ".bash", ".zsh", ".pl", ".ps1" } },
+        .{ .syntax = ruby, .extensions = &.{ ".rb", ".cmake", ".ex", ".exs", ".r", ".jl" } },
         .{ .syntax = slash, .extensions = &.{
             ".zig",  ".zon",  ".c",  ".h",  ".cc",    ".cpp", ".hpp", ".cs",    ".java", ".js",   ".jsx",   ".mjs", ".cjs", ".ts",
             ".tsx",  ".dart", ".go", ".rs", ".swift", ".kt",  ".kts", ".scala", ".scss", ".less", ".proto", ".m",   ".mm",  ".glsl",
@@ -669,7 +834,7 @@ const Syntax = struct {
     fn of(path: []const u8) ?Syntax {
         const extension = std.fs.path.extension(path);
         // `Makefile`, `Dockerfile`, `.gitignore` and hooks.
-        if (extension.len == 0) return hash;
+        if (extension.len == 0) return shell;
         for (known) |entry| for (entry.extensions) |candidate| {
             if (std.ascii.eqlIgnoreCase(extension, candidate)) return entry.syntax;
         };
@@ -690,8 +855,9 @@ const Syntax = struct {
         }
     };
 
-    /// Checks comments in `line` for workaround phrases and un-earned comments.
-    fn scanComment(self: *const Syntax, line: []const u8, state: *State, line_num: usize, in_earned_block: *bool, in_earned_line_run: *bool) Flags {
+    /// Checks comments in `line` for workaround phrases and un-earned comments, and
+    /// blanks them in `code`, a copy of the line, when there is one.
+    fn scanComment(self: *const Syntax, line: []const u8, state: *State, line_num: usize, in_earned_block: *bool, in_earned_line_run: *bool, code: ?[]u8) Flags {
         var i: usize = 0;
         var flags: Flags = .{};
         const only_comment_prefix = std.mem.trimStart(u8, line, " \t");
@@ -704,6 +870,7 @@ const Syntax = struct {
             const end = std.mem.find(u8, line, close);
             if (state.* == .block) {
                 const body = line[0 .. end orelse line.len];
+                if (code) |copy| @memset(copy[0..if (end) |at| at + close.len else line.len], ' ');
                 flags = flags.merge(.{
                     .workaround = startsWithPhrase(body),
                     .unearned_comment = !in_earned_block.* and !isEarnedTag(body) and !isDirective(body),
@@ -727,6 +894,7 @@ const Syntax = struct {
                     state.* = .block;
                     in_earned_block.* = earned_block;
                 }
+                if (code) |copy| @memset(copy[i..][0..if (end) |at| block.open.len + at + block.close.len else rest.len], ' ');
                 flags = flags.merge(.{
                     .workaround = startsWithPhrase(slice),
                     .unearned_comment = !earned,
@@ -741,7 +909,7 @@ const Syntax = struct {
                 continue :next;
             };
             for (self.line) |marker| {
-                if (std.mem.startsWith(u8, rest, marker) and isMarkerAllowed(marker[0], if (i == 0) ' ' else line[i - 1])) {
+                if (std.mem.startsWith(u8, rest, marker) and self.isMarkerAllowed(rest, if (i == 0) ' ' else line[i - 1])) {
                     const body = rest[marker.len..];
                     const is_full_line = std.mem.startsWith(u8, only_comment_prefix, marker);
                     const is_shebang = line_num == 1 and marker[0] == '#' and std.mem.startsWith(u8, rest, "#!");
@@ -755,6 +923,7 @@ const Syntax = struct {
                     } else {
                         in_earned_line_run.* = false;
                     }
+                    if (code) |copy| @memset(copy[i..], ' ');
                     return flags.merge(.{
                         .workaround = startsWithPhrase(body),
                         .unearned_comment = !allowed,
@@ -770,9 +939,14 @@ const Syntax = struct {
     }
 
     /// `#` is often something else within a word, and `//` within a URL.
-    fn isMarkerAllowed(marker: u8, before: u8) bool {
-        return switch (marker) {
-            '#' => std.ascii.isWhitespace(before),
+    fn isMarkerAllowed(self: *const Syntax, rest: []const u8, before: u8) bool {
+        return switch (rest[0]) {
+            '#' => std.ascii.isWhitespace(before) or switch (self.hash_start) {
+                .word => false,
+                .command => std.mem.findScalar(u8, ";&|()", before) != null,
+                .interpolated => !std.mem.startsWith(u8, rest, "#{"),
+                .anywhere => true,
+            },
             '/' => before != ':',
             else => true,
         };
@@ -1043,6 +1217,183 @@ test "stale release tags in README are reported against build.zig.zon" {
     try testing.expectEqual(@as(?usize, 2), scoped.findings.items[0].line);
     try testing.expectEqual(.stale_release_tag, scoped.findings.items[1].rule);
     try testing.expectEqual(@as(?usize, 2), scoped.findings.items[1].line);
+}
+
+/// The findings for a repo of `sources`, each a path and its contents, after all passes.
+fn checkSources(arena: Allocator, sources: []const [2][]const u8, options: Options) !Checker {
+    const files = try arena.alloc(File, sources.len);
+    for (files, sources) |*file, source| file.* = .{ .path = source[0] };
+    var checker: Checker = try .init(arena, files, options);
+    for (sources) |source| try checker.checkFile(source[0], source[1]);
+    while (checker.nextLookup()) |lookup| {
+        const bytes = for (sources) |source| {
+            if (std.mem.eql(u8, source[0], lookup.path)) break source[1];
+        } else unreachable;
+        try checker.inspect(testing.allocator, &lookup, bytes);
+    }
+    try checker.finish();
+    return checker;
+}
+
+/// The line, or 0 for a whole file, and a part of the message.
+const Expected = struct { Rule, usize, []const u8 };
+
+fn expectFindings(wanted: []const Expected, sources: []const [2][]const u8, options: Options) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const checker = try checkSources(arena_state.allocator(), sources, options);
+    const findings = checker.findings.items;
+    errdefer for (findings) |finding| std.debug.print("{t} {s}:{?d}: {s}\n", .{ finding.rule, finding.path, finding.line, finding.message });
+    try testing.expectEqual(wanted.len, findings.len);
+    for (wanted, findings) |want, finding| {
+        try testing.expectEqual(want[0], finding.rule);
+        try testing.expectEqual(want[1], finding.line orelse 0);
+        try testing.expect(std.mem.find(u8, finding.message, want[2]) != null);
+    }
+}
+
+const no_oss: Options = .{ .has_oss = false };
+
+test "the header of a kernel is earned while both of its names lead somewhere" {
+    const reference = "pub const Plain = struct {\n    pub fn sum() void {}\n};\nfn used() void { gone(); }\n// SAFETY: absent\n";
+    const tests = "const used = 1;\ntest \"agrees with #1\" {}\n";
+    const script: [2][]const u8 = .{ "build.zig", "" };
+    const Case = struct { []const u8, []const u8, usize, []const u8 };
+    for ([_]Case{
+        .{ "src/plain.zig#Plain.sum", "src/tests.zig#agrees with #1", 0, "" },
+        .{ "src/plain.zig#sum", "src/tests.zig#agrees with #1", 3, "src/plain.zig has no symbol 'sum'" },
+        .{ "src/plain.zig#gone", "src/tests.zig#agrees with #1", 3, "has no symbol 'gone'" },
+        .{ "src/plain.zig#absent", "src/tests.zig#agrees with #1", 3, "has no symbol 'absent'" },
+        .{ "src/none.zig#sum", "src/tests.zig#agrees with #1", 3, "not tracked: src/none.zig" },
+        .{ "src#sum", "src/tests.zig#agrees with #1", 3, "not tracked: src" },
+        .{ "src/plain.zig#Plain.sum", "src/tests.zig#agrees", 4, "src/tests.zig has no test 'agrees'" },
+        .{ "src/plain.zig#Plain.sum", "src/tests.zig#used", 4, "has no test 'used'" },
+        .{ "src/plain.zig#Plain.sum", "src/none.zig#agrees with #1", 4, "test of a kernel is in a file that is not tracked: src/none.zig" },
+        .{ "src/plain.zig#Plain.sum", "src/broken.zig#agrees", 4, "src/broken.zig cannot be parsed" },
+    }) |case| {
+        errdefer std.debug.print("{s} {s}\n", .{ case[0], case[1] });
+        var buffer: [256]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buffer, "const a = 1;\n// Kernel: sums fast\n// Reference: {s}\n// Test: {s}\nfn b() void {{}}\n", .{ case[0], case[1] });
+        const sources = [_][2][]const u8{ .{ "src/fast.zig", text }, .{ "src/plain.zig", reference }, .{ "src/tests.zig", tests }, .{ "src/broken.zig", "const = 1;" }, script };
+        const wanted = [_]Expected{.{ .kernel_reference, case[2], case[3] }};
+        try expectFindings(wanted[0..@intFromBool(case[2] > 0)], &sources, no_oss);
+    }
+}
+
+test "a header of a kernel works in any language, and its own lines prove nothing" {
+    const header = "# Kernel: sums fast\n# Reference: plain.py#Plain.total\n# Test: test_sum.py#test_agrees\n";
+    const fast: [2][]const u8 = .{ "fast.py", header };
+    const plain: [2][]const u8 = .{ "plain.py", "class Plain:\n    def total(self): pass\n" };
+    try expectFindings(&.{}, &.{ fast, plain, .{ "test_sum.py", "def test_agrees(): pass\n" } }, no_oss);
+    try expectFindings(&.{.{ .kernel_reference, 3, "test_sum.py has no test 'test_agrees'" }}, &.{ fast, plain, .{ "test_sum.py", "x = 1 # noqa: test_agrees\n" } }, no_oss);
+    try expectFindings(&.{.{ .kernel_reference, 2, "a.c has no symbol 'plain'" }}, &.{.{ "a.c", "// Kernel: x\n// Reference: a.c#plain\n// Test: a.c#fast\nvoid fast(void);\n" }}, no_oss);
+}
+
+test "a hash without a space before it starts a comment where the language says so" {
+    const Case = struct { []const u8, []const u8, bool };
+    for ([_]Case{
+        .{ "a.py", "x = 1# absent also_absent", false },
+        .{ "a.py", "x = 1#{absent", false },
+        .{ "a.py", "x = '#' + f(\"#\", absent)", true },
+        .{ "a.py", "x = \"\"\"a\nb#c\"\"\" + absent", true },
+        .{ "a.toml", "x = 1# absent", false },
+        .{ "a.rb", "x = 1# absent", false },
+        .{ "a.rb", "x = <<~T\n  a#{absent}\nT", true },
+        .{ "a.sh", "x=1;# absent", false },
+        .{ "a.sh", "(f)# absent", false },
+        .{ "a.sh", "f $# ${x#y} a#b absent", true },
+        .{ "hook", "x=1;# absent", false },
+        .{ "a.yml", "a: b#c absent", true },
+    }) |case| {
+        errdefer std.debug.print("{s}: {s}\n", .{ case[0], case[1] });
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const code = try codeOf(arena_state.allocator(), case[0], case[1]);
+        try testing.expectEqual(case[2], std.mem.find(u8, code, "absent") != null);
+    }
+    const header = "# Kernel: x\n# Reference: plain.py#absent\n# Test: plain.py#also_absent\n";
+    try expectFindings(&.{
+        .{ .kernel_reference, 2, "plain.py has no symbol 'absent'" },
+        .{ .kernel_reference, 3, "plain.py has no test 'also_absent'" },
+    }, &.{ .{ "fast.py", header }, .{ "plain.py", "x = 1# absent also_absent\n" } }, .{ .has_oss = false, .earned_comments = .off });
+}
+
+test "a header of a kernel is read wherever the comments of a language are known" {
+    const options: Options = .{ .has_oss = false, .earned_comments = .off };
+    const plain: [2][]const u8 = .{ "plain.c", "/** API */ int sum(void);\n/* two\n   lines */ int total(void); /* a */ int /* b */ last(void); // sum_old\n" };
+    for ([_][2][]const u8{
+        .{ "Fast.java", "//" }, .{ "fast.hpp", "//" }, .{ "Fast.cs", "//" }, .{ "fast.rb", "#" }, .{ "fast.lua", "--" }, .{ "fast.ps1", "#" },
+    }) |language| {
+        errdefer std.debug.print("{s}\n", .{language[0]});
+        var buffer: [128]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buffer, "{0s} Kernel: x\n{0s} Reference: plain.c#gone\n{0s} Test: plain.c#sum\n", .{language[1]});
+        try expectFindings(&.{.{ .kernel_reference, 2, "plain.c has no symbol 'gone'" }}, &.{ .{ language[0], text }, plain }, options);
+    }
+    for ([_]struct { []const u8, bool }{
+        .{ "sum", true }, .{ "total", true }, .{ "last", true }, .{ "API", false }, .{ "lines", false }, .{ "b", false }, .{ "sum_old", false },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        var buffer: [128]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buffer, "// Kernel: x\n// Reference: plain.c#{s}\n// Test: plain.c#sum\n", .{case[0]});
+        const wanted = [_]Expected{.{ .kernel_reference, 2, "has no symbol" }};
+        try expectFindings(wanted[0..@intFromBool(!case[1])], &.{ .{ "fast.c", text }, plain }, options);
+    }
+}
+
+test "only the three lines of a kernel are earned, and only together" {
+    const files = [_][2][]const u8{ .{ "build.zig", "" }, .{ "b.zig", "fn f() void {}\ntest \"t\" {}\n" } };
+    const reference = "// Reference: b.zig#f\n";
+    const proof = "// Test: b.zig#t\n";
+    try expectFindings(&.{.{ .unearned_comment, 4, "not machine-consumed" }}, &(files ++ .{.{ "a.zig", "// Kernel: x\n" ++ reference ++ proof ++ "// and more\n" }}), no_oss);
+    try expectFindings(&.{ .{ .unearned_comment, 1, "incomplete header" }, .{ .unearned_comment, 2, "not machine-consumed" } }, &(files ++ .{.{ "a.zig", "// Kernel: x\n" ++ reference }}), no_oss);
+    try expectFindings(&.{ .{ .unearned_comment, 1, "not machine-consumed" }, .{ .unearned_comment, 2, "not machine-consumed" } }, &(files ++ .{.{ "a.zig", reference ++ proof }}), no_oss);
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var added: std.StringHashMapUnmanaged([]const LineRange) = .empty;
+    var options = no_oss;
+    options.earned_comments = .added;
+    options.added_lines = &added;
+    const old = files ++ .{.{ "a.zig", "// Kernel: x\n" ++ reference ++ "// Test: b.zig#gone\n" }};
+    // INVARIANT: a claim is checked even if its lines are old, since its test can go alone.
+    try expectFindings(&.{.{ .kernel_reference, 3, "has no test 'gone'" }}, &old, options);
+    for ([_]struct { usize, []const u8, []const usize }{
+        .{ 1, "// Kernel: x\nconst a = 1;\n", &.{1} },
+        .{ 2, "// Kernel: x\nconst a = 1;\n", &.{} },
+        .{ 3, "// Kernel: x\n// Reference: b.zig#f\nconst a = 1;\n", &.{} },
+        .{ 2, "// Kernel: x\n// Reference: b.zig#f\nconst a = 1;\n", &.{ 1, 2 } },
+        .{ 3, "// Kernel: x\nconst a = 1;\n// Test: b.zig#t\n", &.{3} },
+    }) |case| {
+        errdefer std.debug.print("line {d} of: {s}\n", .{ case[0], case[1] });
+        try added.put(arena_state.allocator(), "a.zig", &.{.{ .start = case[0], .end = case[0] }});
+        var wanted: [2]Expected = undefined;
+        for (wanted[0..case[2].len], case[2]) |*want, line| want.* = .{ .unearned_comment, line, if (line == 1) "incomplete header" else "not machine-consumed" };
+        try expectFindings(wanted[0..case[2].len], &(files ++ .{.{ "a.zig", case[1] }}), options);
+    }
+}
+
+test "documented steps have to be in the build script or what it imports" {
+    const script: [2][]const u8 = .{ "build.zig", "const helper = @import(\"src/helper.zig\"); fn build(b: *std.Build) void { b.step(\"test\", \"\"); helper.add(b, .{}); }" };
+    const helper: [2][]const u8 = .{ "src/helper.zig", "const O = struct { step_name: []const u8 = \"lint\" }; pub fn add(b: *std.Build, o: O) void { b.step(o.step_name, \"\"); }" };
+    const readme: [2][]const u8 = .{ "README.md", "`zig build test`\n```sh\nzig build lint\nzig build nonexistent-step\n```\n" };
+    const agents: [2][]const u8 = .{ "AGENTS.md", "- `zig build tset`, `zig build <step>`, `zig build install`\n" };
+    try expectFindings(&.{
+        .{ .build_step, 4, "build.zig has no step 'nonexistent-step'" },
+        .{ .build_step, 1, "build.zig has no step 'tset'" },
+    }, &.{ script, helper, readme, agents }, no_oss);
+    try expectFindings(&.{}, &.{ readme, agents }, no_oss);
+    try expectFindings(&.{}, &.{ script, helper, readme, agents }, .{ .has_oss = false, .skip_zig = true });
+    try expectFindings(&.{}, &.{ script, helper, .{ "docs.md", readme[1] } }, no_oss);
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const open = try checkSources(arena_state.allocator(), &.{ .{ "build.zig", "const dep = @import(\"dep\");" }, .{ "README.md", "`zig build lint`" } }, no_oss);
+    try testing.expectEqual(0, open.findings.items.len);
+    const note = "README.md:1: not checked: step 'lint' may come from a package or be named at run time";
+    try testing.expectEqualStrings(note, open.notes.items[0]);
+    const computed = try checkSources(arena_state.allocator(), &.{ .{ "build.zig", "fn build(b: *std.Build) void { b.step(b.fmt(\"li{s}\", .{x}), \"lint\"); }" }, .{ "README.md", "`zig build lint`" } }, no_oss);
+    try testing.expectEqual(0, computed.findings.items.len);
+    try testing.expectEqualStrings(note, computed.notes.items[0]);
 }
 
 fn isCodePath(path: []const u8) bool {

@@ -142,13 +142,40 @@ pub const TestList = struct {
         return rest[0..std.mem.findScalar(u8, rest, 0).?];
     }
 
-    /// One `index<TAB>name` line per test.
-    pub fn write(list: *const TestList, w: *Io.Writer) Io.Writer.Error!void {
-        for (0..list.offsets.len) |index| {
-            try w.print("{d}\t", .{index});
-            try failure_record.writeTextEscaped(w, list.name(@intCast(index)) catch unreachable);
+    /// The tests with `filter` in their name, as `--test-filter` of the compiler selects
+    /// them. An empty filter matches all.
+    pub fn matching(list: *const TestList, filter: []const u8) MatchIterator {
+        return .{ .list = list, .filter = filter };
+    }
+
+    /// One `index<TAB>name` line per test that `filter` matches. Returns how many.
+    pub fn write(list: *const TestList, w: *Io.Writer, filter: ?[]const u8) Io.Writer.Error!usize {
+        var count_written: usize = 0;
+        var matches = list.matching(filter orelse "");
+        while (matches.next()) |match| : (count_written += 1) {
+            try w.print("{d}\t", .{match.index});
+            try failure_record.writeTextEscaped(w, match.name);
             try w.writeByte('\n');
         }
+        return count_written;
+    }
+};
+
+pub const MatchIterator = struct {
+    list: *const TestList,
+    filter: []const u8,
+    index: u32 = 0,
+
+    pub const Match = struct { index: u32, name: []const u8 };
+
+    pub fn next(it: *MatchIterator) ?Match {
+        while (it.index < it.list.count()) {
+            const index = it.index;
+            it.index += 1;
+            const name = it.list.name(index) catch unreachable;
+            if (std.mem.find(u8, name, it.filter) != null) return .{ .index = index, .name = name };
+        }
+        return null;
     }
 };
 
@@ -483,8 +510,12 @@ test "test list decodes, looks up, and prints by index" {
 
     var out_buffer: [64]u8 = undefined;
     var out: Io.Writer = .fixed(&out_buffer);
-    try list.write(&out);
+    try testing.expectEqual(2, try list.write(&out, null));
     try testing.expectEqualStrings("0\ta.one\n1\tb.two\n", out.buffered());
+    out = .fixed(&out_buffer);
+    try testing.expectEqual(1, try list.write(&out, "two"));
+    try testing.expectEqualStrings("1\tb.two\n", out.buffered());
+    try testing.expectEqual(0, try list.write(&out, "Two"));
 }
 
 test "test list rejects malformed metadata" {

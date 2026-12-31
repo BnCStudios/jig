@@ -5,9 +5,13 @@
 //! published come from a file outside the repo, and can be kept out of the output.
 
 pub const check = @import("check.zig");
+pub const kernel = @import("kernel.zig");
 pub const repo = @import("repo.zig");
+pub const steps = @import("steps.zig");
 
 test {
     _ = check;
+    _ = kernel;
     _ = repo;
+    _ = steps;
 }

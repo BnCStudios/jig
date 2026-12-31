@@ -4,7 +4,7 @@ const std = @import("std");
 const Io = std.Io;
 const testing = std.testing;
 const paths = @import("paths");
-const repo = @import("repo_check").repo;
+const repo = @import("repo_check_main").repo_check.repo;
 
 const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 
@@ -359,6 +359,60 @@ test "a source that does not parse is named, and not quoted when terms are hidde
     try f.writeOutside("repo/src/loose.zig", "const a = 1;\n");
     try f.expect(0, &open, "repo-check: 11 files, 0 findings\n");
     try testing.expectEqual(1, (try f.check(&(open ++ .{"--staged"}))).code);
+}
+
+test "the names in the header of a kernel are looked up, in what is staged too" {
+    const f: *Fixture = try .init();
+    defer f.deinit();
+    const header = "// Kernel: adds eight at a time\n// Reference: src/plain.zig#sum\n// Test: src/plain.zig#fast agrees\n";
+    const plain = "pub fn sum() void {}\ntest \"fast agrees\" {}\n";
+    try f.write("build.zig", "const a = 1;\n");
+    try f.write("src/fast.zig", header ++ "pub fn fast() void {}\n");
+    try f.write("src/plain.zig", plain);
+    try f.expect(0, &.{}, "repo-check: 10 files, 0 findings\n");
+
+    try f.write("src/plain.zig", "pub fn total() void {}\ntest \"fast agree\" {}\n");
+    const broken =
+        \\src/fast.zig:2: src/plain.zig has no symbol 'sum'
+        \\src/fast.zig:3: src/plain.zig has no test 'fast agrees'
+        \\repo-check: 10 files, 2 findings
+        \\
+    ;
+    try f.expect(1, &.{}, broken);
+    try f.writeOutside("repo/src/plain.zig", plain);
+    try f.expect(0, &.{}, "repo-check: 10 files, 0 findings\n");
+    try f.expect(1, &.{"--staged"}, broken);
+
+    try f.git(&.{ "rm", "-q", "-f", "--cached", "src/plain.zig" });
+    try f.expect(1, &.{},
+        \\src/fast.zig:2: symbol of a kernel is in a file that is not tracked: src/plain.zig
+        \\src/fast.zig:3: test of a kernel is in a file that is not tracked: src/plain.zig
+        \\repo-check: 9 files, 2 findings
+        \\
+    );
+}
+
+test "a documented step that build.zig does not have fails" {
+    const f: *Fixture = try .init();
+    defer f.deinit();
+    const agents = "Run `zig build check`, `zig build <step>` or `zig build install`.\n";
+    try f.write("AGENTS.md", agents);
+    try f.write("tools/steps.zig", "pub fn add(b: anytype) void {\n    b.step(\"check\", \"\");\n}\n");
+    try f.write("build.zig", "const steps = @import(\"tools/steps.zig\");\n");
+    try f.expect(0, &.{}, "repo-check: 10 files, 0 findings\n");
+    try f.write("AGENTS.md", agents ++ "Then `zig build nonexistent-step`.\n");
+    const missing = "AGENTS.md:2: build.zig has no step 'nonexistent-step'\nrepo-check: 10 files, 1 findings\n";
+    try f.expect(1, &.{}, missing);
+    try f.expect(1, &.{"--staged"}, missing);
+    try f.expect(0, &.{"--skip-zig"}, "repo-check: 10 files, 0 findings\n");
+
+    try f.write("build.zig", "const steps = @import(\"steps\");\n");
+    const open = try f.check(&.{});
+    try testing.expectEqual(0, open.code);
+    try testing.expect(std.mem.find(u8, open.stderr, "AGENTS.md:2: not checked: step 'nonexistent-step'") != null);
+
+    try f.git(&.{ "rm", "-q", "-f", "build.zig" });
+    try f.expect(0, &.{}, "repo-check: 9 files, 0 findings\n");
 }
 
 test "without a repo there is no pass" {

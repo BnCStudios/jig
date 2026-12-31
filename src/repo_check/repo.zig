@@ -87,23 +87,31 @@ pub fn checkRepo(gpa: Allocator, io: Io, arena: Allocator, settings: *const Sett
     }
     var checker: rules.Checker = try .init(arena, files, options);
     try checker.checkPaths();
-    for (tracked) |entry| {
+    const contents: Contents = .{
+        .gpa = gpa,
+        .io = io,
+        .settings = settings,
+        .top = top,
+        .root = root,
+        .blobs = if (settings.is_staged) &blobs else null,
+        .log = log,
+    };
+    for (tracked) |*entry| {
         if (entry.file.mode == .link or entry.file.mode == .submodule) continue;
-        const bytes = if (settings.is_staged) blobs.read(gpa, entry.oid, needsSize(entry.file.path)) catch |err| {
-            try log.print("repo-check: cannot read {s} from the index\n", .{try checker.hide(entry.file.path)});
-            return err;
-        } else readFile(gpa, io, root, entry.file.path) catch |err| switch (err) {
-            // Deleted, but not for `git`, which would still publish it.
-            error.FileNotFound, error.NotDir, error.IsDir => try git(gpa, io, gpa, settings, top, &.{ "cat-file", "blob", entry.oid }, log),
-            else => {
-                try log.print("repo-check: cannot read {s}\n", .{try checker.hide(entry.file.path)});
-                return err;
-            },
-        };
+        const bytes = try contents.read(entry, &checker);
         defer gpa.free(bytes);
         try checker.checkFile(entry.file.path, bytes);
     }
+    while (checker.nextLookup()) |lookup| {
+        const entry = for (tracked) |*entry| {
+            if (std.mem.eql(u8, entry.file.path, lookup.path)) break entry;
+        } else unreachable;
+        const bytes = try contents.read(entry, &checker);
+        defer gpa.free(bytes);
+        try checker.inspect(gpa, &lookup, bytes);
+    }
     try checker.finish();
+    for (checker.notes.items) |note| try log.print("repo-check: {s}\n", .{note});
     if (settings.fmt_zig) |zig| if (checker.hasZig()) {
         if (!settings.is_staged) {
             try checkFormat(gpa, io, arena, zig, top, &checker);
@@ -115,6 +123,35 @@ pub fn checkRepo(gpa: Allocator, io: Io, arena: Allocator, settings: *const Sett
     };
     return .{ .files = files.len, .findings = checker.findings.items };
 }
+
+/// Where the contents of tracked files come from, which is the same for every rule.
+const Contents = struct {
+    gpa: Allocator,
+    io: Io,
+    settings: *const Settings,
+    top: []const u8,
+    root: Io.Dir,
+    /// Null for the working tree.
+    blobs: ?*Blobs,
+    log: *Io.Writer,
+
+    /// Allocated with `gpa`. `checker` hides what may not be in the log.
+    fn read(self: *const Contents, entry: *const Tracked, checker: *const rules.Checker) ![]u8 {
+        const path = entry.file.path;
+        if (self.blobs) |blobs| return blobs.read(self.gpa, entry.oid, needsSize(path)) catch |err| {
+            try self.log.print("repo-check: cannot read {s} from the index\n", .{try checker.hide(path)});
+            return err;
+        };
+        return readFile(self.gpa, self.io, self.root, path) catch |err| switch (err) {
+            // INVARIANT: a deleted file is still there for `git`, which would publish it.
+            error.FileNotFound, error.NotDir, error.IsDir => git(self.gpa, self.io, self.gpa, self.settings, self.top, &.{ "cat-file", "blob", entry.oid }, self.log),
+            else => {
+                try self.log.print("repo-check: cannot read {s}\n", .{try checker.hide(path)});
+                return err;
+            },
+        };
+    }
+};
 
 /// Reads files from the index with one `git cat-file`, since a process for each
 /// would take long.
