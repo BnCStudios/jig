@@ -169,7 +169,7 @@ pub fn build(b: *std.Build) void {
     const ztest = b.addExecutable(.{
         .name = "ztest",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/test_loop/cli.zig"),
+            .root_source_file = b.path("src/ztest_main.zig"),
             .target = target,
             .optimize = optimize,
         }),
@@ -214,6 +214,7 @@ pub fn build(b: *std.Build) void {
         "--exempt", "src/sandbox/cli.zig",
         "--exempt", "src/sandbox/runner.zig",
         "--exempt", "src/test_loop/cli.zig",
+        "--exempt", "src/test_loop/compiled_mutants.zig",
         "--exempt", "src/test_loop/compiler.zig",
         "--exempt", "src/test_loop/runner.zig",
         "--exempt", "src/test_loop/witness.zig",

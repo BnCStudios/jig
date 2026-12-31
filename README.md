@@ -14,7 +14,7 @@ Command line tools that give people and coding agents fast, trustworthy feedback
 | `jig lane` | runs a command in a local or remote isolated workspace and writes a receipt |
 | `jig govern` | gates builds on one host by available jobs and memory |
 | `jig-env` | hydrates SHA-256-pinned toolchain bundles into a user-space virtual environment |
-| `jig-effects` | probes for `zig-bnc` (`--emit-effects`), diffs `effects.lock.zon`, or falls back to `static-check` |
+| `jig-effects` | probes for `zig-bnc` (`--emit-effects`), diffs `effects.lock.zon` or falls back to `static-check`, and prints compiler `facts` |
 | `repo-check` | language-agnostic repo hygiene checks (OSS files, hooks, LF, dashes, sizes, kernel headers, documented build steps, `--denylist --value-blind`) |
 | `non-zig` | fails on unlisted non-Zig files without a reason in `non_zig_allow.zon` |
 | `gate` | proves module reachability invariants and reproducible builds |
@@ -67,6 +67,9 @@ jig-effects probe
 jig-effects update --lockfile effects.lock.zon -- src/root.zig
 jig-effects check --lockfile effects.lock.zon -- src/root.zig
 
+# Compiler facts as text or JSON (requires a compiler with --emit-facts)
+jig-effects facts --format json src/root.zig
+
 # User-space toolchain environment
 jig-env sync
 jig-env run -- zig build test
@@ -79,7 +82,11 @@ ztest witness --range src/foo.zig:10-25 --cmd "zig test src/foo.zig"
 
 ### Filters That Match Nothing (`ztest`)
 
-`ztest run --filter` and `ztest list --filter` exit `2` when no test has the text in its name, and print the near names. `ztest cached` does the same for a `zig test --test-filter` whose output does not show a test that ran with the filter in its name, since unnamed `test {}` blocks run whatever the filter is. A script or a build exits `2` too when its output shows that no such test ran. When that is not clear, it keeps its exit status and its pass is not recorded. With or without a filter, a pass is not recorded when the output shows a failed test or test records that contradict each other. The `@<file>` of a `zig test` is read for filters too, and a pass of a script that gets an `@<file>` is not recorded. A filter that only `build.zig` sees is not checked. `affected-tests` with nothing affected is a success.
+`ztest run --filter` and `ztest list --filter` exit `2` when no test has the text in its name, and print the near names. `ztest cached` does the same for a `zig test --test-filter` that it starts directly and whose output does not show a test that ran with the filter in its name, since unnamed `test {}` blocks run whatever the filter is. A wrapper such as `env`, a script or a build exits `2` too when its output shows that no such test ran. When that is not clear, it keeps its exit status and its pass is not recorded. With or without a filter, a pass is not recorded when the output shows a failed test or test records that contradict each other. The `@<file>` of a `zig test` is read for filters too, and a pass of a script that gets an `@<file>` is not recorded. A filter that only `build.zig` sees is not checked. `affected-tests` with nothing affected is a success.
+
+### Compiled Mutants (`ztest witness`)
+
+With a compiler that has `--emit-mutants=`, `ztest witness` compiles a plain `zig test` command once, checks that the binary passes with `ZIG_MUTANT_ID=0`, and runs it again for each mutant on the changed lines. It prints a `file:line:kind` for each mutant and changes no file. With stock Zig, with any other command, or when the compiler made no mutants for a file with changed operators, it rewrites the source and runs the command for each mutant.
 
 ### Kernel Headers and Documented Steps (`repo-check`)
 
@@ -122,7 +129,7 @@ _ = jig.addTestAffected(b, b.dependency("jig", .{}), .{
 
 ### Compiler Identity & Optional Flags
 
-`affected-tests` and `ztest` identify compilers by executable contents and library directory, never just by version string, so stock Zig and patched builds like `zig-bnc` never share cache hits. Optional compiler flags (`--error-format=json-compact`, `--emit-test-deps`, `--emit-effects`, `--check-constraints`) are probed at runtime.
+`affected-tests` and `ztest` identify compilers by executable contents and library directory, never just by version string, so stock Zig and patched builds like `zig-bnc` never share cache hits. Optional compiler flags (`--error-format=json-compact`, `--emit-test-deps`, `--emit-effects`, `--check-constraints`, `--emit-mutants`, `--emit-facts`) are probed at runtime.
 
 For security reporting, see [SECURITY.md](SECURITY.md). For contributor conventions and test commands, see [AGENTS.md](AGENTS.md).
 

@@ -39,7 +39,7 @@ pub const Digest = [Blake3.digest_length]u8;
 
 /// Bump when the digest input layout changes, or what counts as a pass, so old passes
 /// stop matching.
-const digest_layout = "jig test cache v5";
+const digest_layout = "jig test cache v6";
 const record_directory = ".jig-cache/ztest";
 const invalidated_directory = ".jig-cache/ztest-invalidated";
 const record_header = "jig test pass v1\n";
@@ -746,7 +746,7 @@ test "an edit that was undone keeps the key but alters the stamp" {
 
 test "keys of older layouts stay retired" {
     // INVARIANT: records of these layouts can hold a pass of a filter that named no test.
-    for ([_][]const u8{ "jig test cache v1", "jig test cache v2", "jig test cache v3" }) |retired| {
+    for ([_][]const u8{ "jig test cache v1", "jig test cache v2", "jig test cache v3", "jig test cache v4", "jig test cache v5" }) |retired| {
         try testing.expect(!std.mem.eql(u8, retired, digest_layout));
     }
 }

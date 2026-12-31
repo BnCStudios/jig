@@ -2,6 +2,7 @@
 //! checking for fast edit-and-verify loops.
 
 pub const cache = @import("cache.zig");
+pub const compiled_mutants = @import("compiled_mutants.zig");
 pub const compiler = @import("compiler.zig");
 pub const failure_record = @import("failure_record.zig");
 pub const filter_evidence = @import("filter_evidence.zig");
@@ -15,6 +16,7 @@ pub const cli = @import("cli.zig");
 
 test {
     _ = cache;
+    _ = compiled_mutants;
     _ = compiler;
     _ = failure_record;
     _ = filter_evidence;
