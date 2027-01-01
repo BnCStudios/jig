@@ -68,7 +68,7 @@ pub fn checkRepo(gpa: Allocator, io: Io, arena: Allocator, settings: *const Sett
     const files = try arena.alloc(rules.File, tracked.len);
     for (files, tracked) |*file, entry| file.* = entry.file;
     var options = settings.rules;
-    const binary_paths = try binaryPaths(gpa, io, arena, settings, top, log);
+    const binary_paths = try binaryPaths(gpa, io, arena, settings, top, tracked, log);
     options.binary_paths = &binary_paths;
     if (options.origin_slug == null) {
         if (originSlug(gpa, io, arena, settings, top)) |slug| options.origin_slug = slug;
@@ -144,7 +144,7 @@ pub fn fix(gpa: Allocator, io: Io, arena: Allocator, settings: *const Settings, 
     var root = try Io.Dir.cwd().openDir(io, top, .{});
     defer root.close(io);
     var file_paths: std.ArrayList([]const u8) = .empty;
-    const binary_paths = try binaryPaths(gpa, io, arena, settings, top, log);
+    const binary_paths = try binaryPaths(gpa, io, arena, settings, top, tracked, log);
     for (tracked) |entry| {
         if (entry.file.mode != .regular and entry.file.mode != .executable) continue;
         if (!binary_paths.contains(entry.file.path)) try file_paths.append(arena, entry.file.path);
@@ -163,13 +163,57 @@ pub fn fix(gpa: Allocator, io: Io, arena: Allocator, settings: *const Settings, 
     return error.NotRepaired;
 }
 
-/// The tracked files that have the attribute `binary`, as `git` reads it from all its sources.
-fn binaryPaths(gpa: Allocator, io: Io, arena: Allocator, settings: *const Settings, top: []const u8, log: *Io.Writer) !std.StringHashMapUnmanaged(void) {
+/// The tracked files that have the attribute `binary`, as `git` reads it from all its
+/// sources, with `.gitattributes` from the index when `settings.is_staged`.
+fn binaryPaths(gpa: Allocator, io: Io, arena: Allocator, settings: *const Settings, top: []const u8, tracked: []const Tracked, log: *Io.Writer) !std.StringHashMapUnmanaged(void) {
+    // INVARIANT: no pathspec such as `:(attr:binary)`, since variables change what those mean.
+    const command = [_][]const u8{ "git", "-C", top, "check-attr", "--stdin", "-z", "binary", "--cached" };
+    var child = try std.process.spawn(io, .{
+        .argv = command[0 .. command.len - @intFromBool(!settings.is_staged)],
+        .environ_map = settings.environ,
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .ignore,
+        .create_no_window = true,
+    });
+    defer child.kill(io);
+    // INVARIANT: it answers while it reads, so writing everything first could block both.
+    var feeding = try io.concurrent(writePaths, .{ io, child.stdin.?, tracked });
+    child.stdin = null;
+    defer feeding.cancel(io) catch {};
+    var buffer: [16 * 1024]u8 = undefined;
+    var stdout = child.stdout.?.readerStreaming(io, &buffer);
+    const listing = try stdout.interface.allocRemaining(gpa, .limited(MAX_LISTING_BYTES));
+    defer gpa.free(listing);
+    const term = try child.wait(io);
+    if (!term.success()) {
+        try log.writeAll("repo-check: git check-attr failed\n");
+        return error.GitFailed;
+    }
+    try feeding.await(io);
+
     var found: std.StringHashMapUnmanaged(void) = .empty;
-    const listing = try git(gpa, io, arena, settings, top, &.{ "ls-files", "-z", "--", ":(attr:binary)" }, log);
-    var file_paths = std.mem.tokenizeScalar(u8, listing, 0);
-    while (file_paths.next()) |path| try found.put(arena, path, {});
+    var fields = std.mem.splitScalar(u8, listing, 0);
+    for (tracked) |entry| {
+        const path = entry.file.path;
+        if (!std.mem.eql(u8, fields.next() orelse "", path)) return error.UnexpectedGitOutput;
+        if (!std.mem.eql(u8, fields.next() orelse "", "binary")) return error.UnexpectedGitOutput;
+        const value = fields.next() orelse return error.UnexpectedGitOutput;
+        if (std.mem.eql(u8, value, "set")) try found.put(arena, path, {});
+    }
     return found;
+}
+
+/// Closes `file` at the end, which `git` waits for.
+fn writePaths(io: Io, file: Io.File, tracked: []const Tracked) !void {
+    defer file.close(io);
+    var buffer: [16 * 1024]u8 = undefined;
+    var writer = file.writerStreaming(io, &buffer);
+    for (tracked) |entry| {
+        try writer.interface.writeAll(entry.file.path);
+        try writer.interface.writeByte(0);
+    }
+    try writer.interface.flush();
 }
 
 /// Where the contents of tracked files come from, which is the same for every rule.

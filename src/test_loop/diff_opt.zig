@@ -91,10 +91,9 @@ pub const Command = struct {
     /// Where the arguments start that `zig` passes on to the program: at the first `--`
     /// after it. A `--` of a wrapper before it, or of a command without it, is no such place.
     fn runtimeStart(argv: []const []const u8) usize {
-        var is_after_zig = false;
-        return for (argv, 0..) |arg, index| {
-            if (is_after_zig and std.mem.eql(u8, arg, "--")) break index;
-            if (std.mem.eql(u8, std.fs.path.basename(arg), "zig")) is_after_zig = true;
+        const zig = zigIndex(argv) orelse return argv.len;
+        return for (argv[zig..], zig..) |arg, index| {
+            if (std.mem.eql(u8, arg, "--")) break index;
         } else argv.len;
     }
 
@@ -138,6 +137,77 @@ pub const Command = struct {
         return out.items;
     }
 };
+
+/// A program that runs the command in its arguments.
+const Wrapper = struct {
+    name: []const u8,
+    /// Options that take the next argument as their value.
+    short: []const u8 = "",
+    long: []const []const u8 = &.{},
+    /// Arguments between the options and the command.
+    operands: usize = 0,
+    /// The command starts after the first `--`, and only there.
+    needs_dashes: bool = false,
+
+    const all = [_]Wrapper{
+        .{ .name = "env", .short = "uCaP", .long = &.{ "--unset", "--chdir", "--argv0" } },
+        .{ .name = "nice", .short = "n", .long = &.{"--adjustment"} },
+        .{ .name = "nohup" },
+        .{ .name = "setsid" },
+        .{ .name = "time", .short = "fo", .long = &.{ "--format", "--output" } },
+        .{ .name = "timeout", .short = "ks", .long = &.{ "--kill-after", "--signal" }, .operands = 1 },
+        .{ .name = "stdbuf", .short = "ioe", .long = &.{ "--input", "--output", "--error" } },
+        .{ .name = "ionice", .short = "cn", .long = &.{ "--class", "--classdata" } },
+        .{ .name = "taskset", .operands = 1 },
+        .{ .name = "jig", .needs_dashes = true },
+    };
+
+    fn find(program: []const u8) ?*const Wrapper {
+        return for (&all) |*wrapper| {
+            if (std.mem.eql(u8, std.fs.path.basename(program), wrapper.name)) break wrapper;
+        } else null;
+    }
+
+    /// Where the command starts in `args`, which follow the name of the wrapper, after any
+    /// `NAME=value` for `env`. Can be past their end.
+    fn commandStart(self: *const Wrapper, args: []const []const u8) usize {
+        var at: usize = 0;
+        while (at < args.len) : (at += 1) {
+            const arg = args[at];
+            if (std.mem.eql(u8, arg, "--")) {
+                at += 1;
+                break;
+            }
+            if (self.needs_dashes) continue;
+            if (!std.mem.startsWith(u8, arg, "-")) break;
+            if (self.takesNext(arg)) at += 1;
+        }
+        at += self.operands;
+        while (at < args.len and std.mem.findScalar(u8, args[at], '=') != null) at += 1;
+        return at;
+    }
+
+    /// The value can also be in the same argument, as in `-n5`.
+    fn takesNext(self: *const Wrapper, option: []const u8) bool {
+        if (std.mem.startsWith(u8, option, "--")) return for (self.long) |name| {
+            if (std.mem.eql(u8, option, name)) break true;
+        } else false;
+        const first = std.mem.findAny(u8, option, self.short) orelse return false;
+        return first + 1 == option.len;
+    }
+};
+
+/// Where `zig` is the command that runs, by itself or in known wrappers. As any other
+/// argument it is only data.
+fn zigIndex(argv: []const []const u8) ?usize {
+    var at: usize = 0;
+    while (at < argv.len) {
+        if (std.mem.eql(u8, std.fs.path.basename(argv[at]), "zig")) return at;
+        const wrapper = Wrapper.find(argv[at]) orelse return null;
+        at += 1 + wrapper.commandStart(argv[at + 1 ..]);
+    }
+    return null;
+}
 
 /// Replaces `name` where it is not a part of a longer word, as `Debug` is of `Debugging`.
 fn replaceWhole(arena: Allocator, text: []const u8, name: []const u8, with: []const u8) Allocator.Error![]const u8 {
@@ -414,6 +484,32 @@ test "the mode goes where the command takes it" {
         .{ error.ModeAlreadySet, &.{ "zig", "build", "-Doptimize=safe" } },
         .{ error.ModeAlreadySet, &.{ "zig", "build", "--release=fast" } },
     }) |case| try testing.expectError(case[0], Command.init(testing.failing_allocator, case[1], .Debug, "/c"));
+}
+
+test "zig is the compiler only where a command is" {
+    const Case = struct { ?usize, []const []const u8 };
+    for ([_]Case{
+        .{ 0, &.{ "/x/zig", "test" } },
+        .{ 1, &.{ "env", "zig" } },
+        .{ 7, &.{ "/usr/bin/env", "-i", "-u", "zig", "--chdir", "zig", "A=zig", "zig" } },
+        .{ 3, &.{ "env", "-uzig", "--unset=zig", "zig" } },
+        .{ 6, &.{ "env", "A=1", "timeout", "-s", "KILL", "30", "zig" } },
+        .{ 3, &.{ "nice", "-n", "5", "zig" } },
+        .{ 2, &.{ "nice", "-n5", "zig" } },
+        .{ 4, &.{ "taskset", "-c", "0-3", "nohup", "zig" } },
+        .{ 6, &.{ "jig", "govern", "--jobs", "2", "--", "time", "zig" } },
+        .{ null, &.{ "printf", "%s\n", "zig" } },
+        .{ null, &.{ "env", "printf", "zig" } },
+        .{ null, &.{ "env", "-u", "zig" } },
+        .{ null, &.{ "timeout", "zig" } },
+        .{ null, &.{ "jig", "env", "zig" } },
+        .{ null, &.{} },
+    }) |case| {
+        errdefer std.debug.print("{any}\n", .{case[1]});
+        try testing.expectEqual(case[0], zigIndex(case[1]));
+    }
+    try expectCommand(&.{ "printf", "%s\n", "zig", "--", "ReleaseFast" }, &.{ "printf", "%s\n", "zig", "--", "{optimize}" });
+    try expectCommand(&.{ "env", "A=1", "zig", "test", "-OReleaseFast", "--", "{optimize}" }, &.{ "env", "A=1", "zig", "test", "-O{optimize}", "--", "{optimize}" });
 }
 
 test "only what has to differ is made equal" {

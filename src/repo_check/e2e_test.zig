@@ -417,6 +417,47 @@ test "a file that is binary by attribute, name or content is never repaired" {
     }
 }
 
+test "variables that change pathspecs do not make a binary file text" {
+    const f: *Fixture = try .init();
+    defer f.deinit();
+    const arena = f.arena.allocator();
+    try f.write(".gitattributes", "* text=auto eol=lf\n*.raw binary\n");
+    try f.write("a b.raw", "one \n");
+    try f.track();
+    for ([_][]const u8{ "GIT_LITERAL_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS" }) |name| {
+        errdefer std.debug.print("{s}\n", .{name});
+        try f.environ.put(name, "1");
+        defer _ = f.environ.swapRemove(name);
+        for ([_][]const []const u8{ &.{}, &.{"--staged"}, &.{"--fix"} }) |args| try testing.expectEqual(0, (try f.check(args)).code);
+        try testing.expectEqualStrings("one \n", try f.tmp.dir.readFileAlloc(testing.io, "repo/a b.raw", arena, .limited(64)));
+    }
+}
+
+test "attributes of a staged check are the staged ones" {
+    const f: *Fixture = try .init();
+    defer f.deinit();
+    try f.write("a.txt", "one \n");
+    try f.track();
+    try f.writeOutside("repo/.gitattributes", "* text=auto eol=lf\n*.txt binary\n");
+    try testing.expectEqual(0, (try f.check(&.{})).code);
+    const staged = try f.check(&.{"--staged"});
+    try testing.expectEqual(1, staged.code);
+    try testing.expect(std.mem.startsWith(u8, staged.stdout, "a.txt:1: spaces or tabs at the end of the line\n"));
+    try f.git(&.{ "add", ".gitattributes" });
+    try f.writeOutside("repo/.gitattributes", "* text=auto eol=lf\n");
+    try testing.expectEqual(0, (try f.check(&.{"--staged"})).code);
+    try testing.expectEqual(1, (try f.check(&.{})).code);
+}
+
+test "the attributes of more files than a pipe holds are read" {
+    const f: *Fixture = try .init();
+    defer f.deinit();
+    const arena = f.arena.allocator();
+    const name: [200]u8 = @splat('n');
+    for (0..1000) |i| try f.write(try arena.print("d/{s}{d}", .{ &name, i }), "");
+    try testing.expectEqual(0, (try f.check(&.{})).code);
+}
+
 test "a preview does not print a line with a hidden term" {
     const f: *Fixture = try .init();
     defer f.deinit();

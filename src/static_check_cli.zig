@@ -159,7 +159,7 @@ fn run(gpa: Allocator, arena: Allocator, io: Io, arguments: *const Arguments, ou
     var fixes: Fixes = .{};
     // INVARIANT: every path is looked at before the first repair, so a bad one changes nothing.
     if (arguments.fix != .none) for (arguments.paths()) |path| {
-        rejectLinks(io, arena, normalizeRoot(path)) catch |err| {
+        rejectLinks(io, .cwd(), normalizeRoot(path)) catch |err| {
             try log.print("static-check: {s}: {t}\n", .{ path, err });
             return 2;
         };
@@ -194,26 +194,27 @@ fn run(gpa: Allocator, arena: Allocator, io: Io, arguments: *const Arguments, ou
 
 const Fixes = struct { places: usize = 0, files: usize = 0, diff: std.ArrayList(u8) = .empty };
 
-/// Repairs stay in the tree that a path names, so it must not lead through a link. Of an
-/// absolute path outside the current directory only the end counts, since a system
-/// can have links above it, as macOS has for `/tmp`.
-fn rejectLinks(io: Io, arena: Allocator, root: []const u8) !void {
-    const cwd = Io.Dir.cwd();
-    if (!std.fs.path.isAbsolute(root)) return rejectLinksBelow(io, cwd, root);
-    const path = try std.fs.path.resolve(arena, &.{root});
-    const here = try cwd.realPathFileAlloc(io, ".", arena);
-    if (std.mem.cutPrefix(u8, path, here)) |rest| {
-        if (rest.len == 0) return;
-        if (std.fs.path.isSep(rest[0])) return rejectLinksBelow(io, cwd, rest[1..]);
+/// Repairs stay in the tree that a path names, so no component of it may be a link. The
+/// path is taken as it was given, since `..` after a link does not lead back.
+fn rejectLinks(io: Io, dir: Io.Dir, path: []const u8) !void {
+    var components = std.fs.path.componentIterator(path);
+    while (components.next()) |component| {
+        if ((try dir.statFile(io, component.path, .{ .follow_symlinks = false })).kind != .sym_link) continue;
+        if (!isSystemLink(io, dir, component.path)) return error.LinkInPath;
     }
-    if ((try cwd.statFile(io, path, .{ .follow_symlinks = false })).kind == .sym_link) return error.LinkInPath;
 }
 
-fn rejectLinksBelow(io: Io, dir: Io.Dir, path: []const u8) !void {
-    for (1..path.len + 1) |end| {
-        if (end < path.len and !std.fs.path.isSep(path[end])) continue;
-        if ((try dir.statFile(io, path[0..end], .{ .follow_symlinks = false })).kind == .sym_link) return error.LinkInPath;
+/// macOS itself has links at the root, such as `/tmp` to `private/tmp`.
+fn isSystemLink(io: Io, dir: Io.Dir, path: []const u8) bool {
+    if (!builtin.os.tag.isDarwin()) return false;
+    for ([_][]const u8{ "/tmp", "/var", "/etc" }) |name| {
+        if (!std.mem.eql(u8, path, name)) continue;
+        var buffer: [32]u8 = undefined;
+        const target = buffer[0 .. dir.readLink(io, path, &buffer) catch return false];
+        const inner = std.mem.cutPrefix(u8, std.mem.trimStart(u8, target, "/"), "private") orelse return false;
+        return std.mem.eql(u8, inner, name);
     }
+    return false;
 }
 
 /// Repairs the text of a file, or of every `.zig` file below a directory, or adds to
@@ -533,8 +534,15 @@ test "repairs do not follow links, and one linked path stops all of them" {
     tmp.dir.symLink(io, "../../outside", "app/lib/linked.zig", .{ .is_directory = true }) catch return error.SkipZigTest;
     tmp.dir.symLink(io, "../outside/b.zig", "app/b.zig", .{}) catch return error.SkipZigTest;
     const app = try tmp.dir.realPathFileAlloc(io, "app", arena);
+    // INVARIANT: the paths have to lie outside the current directory, which has the temporary one in it.
+    var before = try Io.Dir.cwd().openDir(io, ".", .{});
+    defer before.close(io);
+    var elsewhere = try tmp.dir.openDir(io, "outside/deep", .{});
+    defer elsewhere.close(io);
+    try std.process.setCurrentDir(io, elsewhere);
+    defer std.process.setCurrentDir(io, before) catch @panic("cannot go back");
 
-    for ([_][]const u8{ "src", "src/", "src/.", "b.zig" }) |name| for ([_][]const u8{ "--fix", "--fix-dry-run" }) |option| {
+    for ([_][]const u8{ "src", "src/", "src/.", "src/deep", "src/deep/", "src/deep/c.zig", "src/../lib", "b.zig" }) |name| for ([_][]const u8{ "--fix", "--fix-dry-run" }) |option| {
         var arguments: Arguments = .{};
         const linked = try std.mem.concat(arena, u8, &.{ app, "/", name });
         try arguments.parse(&.{ option, try std.fs.path.join(arena, &.{ app, "lib" }), linked });
@@ -545,8 +553,8 @@ test "repairs do not follow links, and one linked path stops all of them" {
         try std.testing.expect(std.mem.endsWith(u8, log.written(), ": LinkInPath\n"));
         for (files) |path| try std.testing.expectEqualStrings(text, try tmp.dir.readFileAlloc(io, path, arena, .limited(64)));
     };
-    for ([_][]const u8{ "app/src", "app/src/deep", "app/src/." }) |path| try std.testing.expectError(error.LinkInPath, rejectLinksBelow(io, tmp.dir, path));
-    for ([_][]const u8{ "app/lib", "app/lib/../lib", "app/lib/a.zig" }) |path| try rejectLinksBelow(io, tmp.dir, path);
+    for ([_][]const u8{ "app/src", "app/src/deep", "app/src/." }) |path| try std.testing.expectError(error.LinkInPath, rejectLinks(io, tmp.dir, path));
+    for ([_][]const u8{ "app/lib", "app/lib/../lib", "app/lib/a.zig" }) |path| try rejectLinks(io, tmp.dir, path);
 
     var arguments: Arguments = .{};
     try arguments.parse(&.{ "--fix", app });

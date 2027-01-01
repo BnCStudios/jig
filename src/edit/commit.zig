@@ -48,6 +48,7 @@ pub fn commit(arena: Allocator, io: Io, root: Io.Dir, changes: []const Change) A
         own.stat = stat;
         own.file = prepare(io, root, change.path, change.after, stat.permissions) catch return .{ .index = index, .cause = .not_writable };
         ready += 1;
+        own.written = own.file.file.stat(io) catch return .{ .index = index, .cause = .not_writable };
     }
     // As late as possible, so that nobody's work in the meantime is lost.
     for (changes, pending, 0..) |*change, *own, index| {
@@ -59,7 +60,7 @@ pub fn commit(arena: Allocator, io: Io, root: Io.Dir, changes: []const Change) A
         else if (own.file.replace(io)) |_| continue else |_| .not_renamed;
         var count: usize = 0;
         for (changes[0..index], pending[0..index], 0..) |*earlier, *done, at| {
-            restore(io, root, earlier, done.stat.permissions) catch {
+            restore(io, root, earlier, done) catch {
                 stuck[count] = at;
                 count += 1;
             };
@@ -69,8 +70,9 @@ pub fn commit(arena: Allocator, io: Io, root: Io.Dir, changes: []const Change) A
     return null;
 }
 
-/// `stat` is that of the file that is replaced.
-const Pending = struct { file: Io.File.Atomic, stat: Io.File.Stat };
+/// `stat` is that of the file that is replaced, and `written` that of the new one, which
+/// a rename keeps.
+const Pending = struct { file: Io.File.Atomic, stat: Io.File.Stat, written: Io.File.Stat };
 
 fn prepare(io: Io, root: Io.Dir, path: []const u8, text: []const u8, permissions: Io.File.Permissions) !Io.File.Atomic {
     var file = try root.createFileAtomic(io, path, .{ .replace = true, .permissions = permissions });
@@ -82,10 +84,11 @@ fn prepare(io: Io, root: Io.Dir, path: []const u8, text: []const u8, permissions
     return file;
 }
 
-fn restore(io: Io, root: Io.Dir, change: *const Change, permissions: Io.File.Permissions) !void {
-    if (!holds(io, root, change.path, change.after, null)) return error.ChangedMeanwhile;
-    var file = try prepare(io, root, change.path, change.before, permissions);
+fn restore(io: Io, root: Io.Dir, change: *const Change, done: *const Pending) !void {
+    var file = try prepare(io, root, change.path, change.before, done.stat.permissions);
     defer file.deinit(io);
+    // INVARIANT: nothing slow comes after this, since an edit in between would be lost.
+    if (!holds(io, root, change.path, change.after, &done.written)) return error.ChangedMeanwhile;
     try file.replace(io);
 }
 
@@ -120,12 +123,18 @@ pub const Faulty = struct {
     count: usize,
     /// What another process writes right before the rename `at`.
     intruder: ?struct { at: usize, change: Change, dir: Io.Dir } = null,
+    syncs: usize = 0,
+    /// What another process does to `path` while the file of the sync `at` is flushed.
+    sync_intruder: ?struct { at: usize, path: []const u8, dir: Io.Dir, act: Act } = null,
+
+    const Act = union(enum) { write: []const u8, replace: []const u8, chmod: Io.File.Permissions };
 
     var self: *Faulty = undefined;
 
     pub fn io(faulty: *Faulty) Io {
         faulty.vtable = testing.io.vtable.*;
         faulty.vtable.dirRename = rename;
+        faulty.vtable.fileSync = sync;
         self = faulty;
         return .{ .userdata = testing.io.userdata, .vtable = &faulty.vtable };
     }
@@ -137,6 +146,27 @@ pub const Faulty = struct {
         };
         if (self.renames >= self.first and self.renames - self.first < self.count) return error.HardwareFailure;
         return testing.io.vtable.dirRename(userdata, old_dir, old, new_dir, new);
+    }
+
+    fn sync(userdata: ?*anyopaque, file: Io.File) Io.File.SyncError!void {
+        defer self.syncs += 1;
+        if (self.sync_intruder) |*own| if (own.at == self.syncs) {
+            intrude(own.dir, own.path, own.act) catch return error.Unexpected;
+        };
+        return testing.io.vtable.fileSync(userdata, file);
+    }
+
+    fn intrude(dir: Io.Dir, path: []const u8, act: Act) !void {
+        switch (act) {
+            .write => |text| try dir.writeFile(testing.io, .{ .sub_path = path, .data = text }),
+            .replace => |text| {
+                var file = try dir.createFileAtomic(testing.io, path, .{ .replace = true });
+                defer file.deinit(testing.io);
+                try file.file.writeStreamingAll(testing.io, text);
+                try file.replace(testing.io);
+            },
+            .chmod => |permissions| try dir.setFilePermissions(testing.io, path, permissions, .{}),
+        }
     }
 };
 
@@ -244,6 +274,41 @@ test "the way back keeps an edit of a file that was already replaced" {
     const failure = try commit(f.arena.allocator(), faulty.io(), f.tmp.dir, &Fixture.changes) orelse return error.EditLost;
     try testing.expectEqualDeep(Failure{ .index = 1, .cause = .not_renamed, .stuck = &.{0} }, failure);
     try f.expect(.{ "me", "b0", "c0" });
+}
+
+test "the way back keeps what happens while the old text is flushed" {
+    const Case = struct { act: Faulty.Act, text: []const u8 };
+    const cases = [_]Case{ .{ .act = .{ .write = "me" }, .text = "me" }, .{ .act = .{ .replace = "a1" }, .text = "a1" } };
+    for (cases) |case| {
+        var f: Fixture = try .init();
+        defer f.deinit();
+        // INVARIANT: three files are flushed on the way there, so sync 3 is the first one back.
+        var faulty: Faulty = .{ .vtable = undefined, .first = 1, .count = 1, .sync_intruder = .{
+            .at = 3,
+            .path = "a",
+            .dir = f.tmp.dir,
+            .act = case.act,
+        } };
+        const failure = try commit(f.arena.allocator(), faulty.io(), f.tmp.dir, &Fixture.changes) orelse return error.EditLost;
+        try testing.expectEqualDeep(Failure{ .index = 1, .cause = .not_renamed, .stuck = &.{0} }, failure);
+        try f.expect(.{ case.text, "b0", "c0" });
+    }
+}
+
+test "the way back keeps new permissions" {
+    if (!@hasDecl(Io.File.Permissions, "fromMode")) return error.SkipZigTest;
+    var f: Fixture = try .init();
+    defer f.deinit();
+    var faulty: Faulty = .{ .vtable = undefined, .first = 1, .count = 1, .sync_intruder = .{
+        .at = 3,
+        .path = "a",
+        .dir = f.tmp.dir,
+        .act = .{ .chmod = .fromMode(0o700) },
+    } };
+    const failure = try commit(f.arena.allocator(), faulty.io(), f.tmp.dir, &Fixture.changes) orelse return error.EditLost;
+    try testing.expectEqualDeep(Failure{ .index = 1, .cause = .not_renamed, .stuck = &.{0} }, failure);
+    try testing.expectEqual(0o700, (try f.tmp.dir.statFile(testing.io, "a", .{})).permissions.toMode() & 0o777);
+    try f.expect(.{ "a1", "b0", "c0" });
 }
 
 test "a file that is longer than one read is compared as a whole" {
