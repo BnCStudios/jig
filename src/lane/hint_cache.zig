@@ -5,7 +5,7 @@
 //! and looks last whether the segment was recycled meanwhile, so an old or torn slot
 //! is a miss and never a wrong value. Records go one after the other into segments.
 //! When all are full, the oldest is given up as a whole by a new generation number,
-//! and no slot has to be found for that. `get` takes no lock. Neither does `put` wait:
+//! and no slot has to be found for that, except when the numbers start again. `get` takes no lock. Neither does `put` wait:
 //! while another one writes, it returns `.busy` and stores nothing.
 
 const std = @import("std");
@@ -204,7 +204,19 @@ pub const HintCache = struct {
         self.active = (self.active + 1) % self.generations.len;
         self.used = 0;
         const next = self.generations[self.active].load(.monotonic) +% 1;
+        if (next == 0) self.forgetActive();
         self.generations[self.active].store(if (next == 0) 1 else next, .release);
+    }
+
+    /// Clears the active segment and every slot that leads into it, since records of its
+    /// first generations would count again once the numbers start over.
+    fn forgetActive(self: *HintCache) void {
+        for (self.buckets) |*bucket| for (&bucket.slots) |*slot| {
+            const at: u32 = @truncate(slot.location.load(.monotonic));
+            if (at / self.segment_words == self.active) slot.location.store(0, .release);
+        };
+        // INVARIANT: a reader can still hold a location from before, so the words go too.
+        for (self.words[self.active * self.segment_words ..][0..self.segment_words]) |*word| @atomicStore(u32, word, 0, .release);
     }
 
     /// The slot of the same tag, or one that leads nowhere, or the next in turn.
@@ -315,6 +327,28 @@ test "generation zero stays the mark of an empty slot" {
     for ([_][]const u8{ "a", "b" }) |key| try testing.expectEqual(.stored, cache.put(key, key));
     try testing.expectEqual(1, cache.generations[1].load(.monotonic));
     try expectValue(&cache, "b", "b");
+}
+
+test "a record given up long ago stays gone when the generations start again" {
+    // INVARIANT: A record has six words here, so a segment has room for two.
+    var cache: HintCache = try .init(testing.allocator, .{ .buckets = 16, .segments = 2, .segment_bytes = 12 * WORD_BYTES });
+    defer cache.deinit(testing.allocator);
+    for ([_][]const u8{ "a", "b", "c", "d" }) |key| try testing.expectEqual(.stored, cache.put(key, key));
+    const stale = for (&cache.bucketOf(HintCache.tagOf("b")).slots) |*slot| {
+        if (slot.tag.load(.monotonic) == HintCache.tagOf("b")) break slot.location.load(.monotonic);
+    } else return error.Missing;
+    try testing.expectEqual(1, stale >> 32);
+    cache.generations[0].store(std.math.maxInt(u32), .monotonic);
+    try expectValue(&cache, "b", null);
+
+    try testing.expectEqual(.stored, cache.put("e", "e"));
+    try testing.expectEqual(1, cache.generations[0].load(.monotonic));
+    try expectValue(&cache, "a", null);
+    try expectValue(&cache, "b", null);
+    for ([_][]const u8{ "c", "d", "e" }) |key| try expectValue(&cache, key, key);
+    for (cache.buckets) |*bucket| for (&bucket.slots) |*slot| try testing.expect(slot.location.load(.monotonic) != stale);
+    var buffer: [16]u8 = undefined;
+    try testing.expectEqual(null, try cache.read(stale, "b", &buffer));
 }
 
 test "a second writer does not wait, and readers do not care" {

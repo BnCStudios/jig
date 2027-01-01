@@ -2,8 +2,9 @@
 //!
 //! Every new text is first written to a temporary file next to its target and
 //! flushed to disk. Only then are the files renamed into place, one after the
-//! other. When a rename fails, the files before it get their old text back. The
-//! ones where that fails too are in `Failure.stuck`.
+//! other. Each file is compared once more right before its own rename. When that
+//! shows a change, or a rename fails, the files before it get their old text back.
+//! The ones where that fails too, or that changed again, are in `Failure.stuck`.
 //!
 //! No common file system renames several files at once. A crash of the machine or
 //! a kill between two renames therefore leaves some files new and the rest old.
@@ -12,6 +13,7 @@
 //! the same mix.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const paths = @import("paths.zig");
@@ -22,8 +24,8 @@ pub const Failure = struct {
     /// Index of the change that failed.
     index: usize,
     cause: Cause,
-    /// Changes that are in place although the commit failed, because the old text
-    /// could not be written back. Almost always empty.
+    /// Files that do not have their old text although the commit failed, because it
+    /// could not be written back, or would undo a later edit. Almost always empty.
     stuck: []const usize = &.{},
 
     pub const Cause = enum { changed_meanwhile, not_writable, not_renamed };
@@ -41,54 +43,70 @@ pub fn commit(arena: Allocator, io: Io, root: Io.Dir, changes: []const Change) A
     var ready: usize = 0;
     defer for (pending[0..ready]) |*own| own.file.deinit(io);
     for (changes, pending, 0..) |*change, *own, index| {
+        std.debug.assert(change.before.len <= plan.MAX_FILE_BYTES);
         const stat = paths.statPlain(io, root, change.path) catch return .{ .index = index, .cause = .not_writable };
-        own.permissions = stat.permissions;
+        own.stat = stat;
         own.file = prepare(io, root, change.path, change.after, stat.permissions) catch return .{ .index = index, .cause = .not_writable };
         ready += 1;
     }
     // As late as possible, so that nobody's work in the meantime is lost.
-    for (changes, 0..) |*change, index| {
-        if (!try isUnchanged(arena, io, root, change)) return .{ .index = index, .cause = .changed_meanwhile };
+    for (changes, pending, 0..) |*change, *own, index| {
+        if (!holds(io, root, change.path, change.before, &own.stat)) return .{ .index = index, .cause = .changed_meanwhile };
     }
-    for (pending, 0..) |*own, index| {
-        own.file.replace(io) catch {
-            var count: usize = 0;
-            for (changes[0..index], pending[0..index], 0..) |*change, done, at| {
-                restore(io, root, change, done.permissions) catch {
-                    stuck[count] = at;
-                    count += 1;
-                };
-            }
-            return .{ .index = index, .cause = .not_renamed, .stuck = stuck[0..count] };
-        };
+    for (changes, pending, 0..) |*change, *own, index| {
+        const cause: Failure.Cause = if (!holds(io, root, change.path, change.before, &own.stat))
+            .changed_meanwhile
+        else if (own.file.replace(io)) |_| continue else |_| .not_renamed;
+        var count: usize = 0;
+        for (changes[0..index], pending[0..index], 0..) |*earlier, *done, at| {
+            restore(io, root, earlier, done.stat.permissions) catch {
+                stuck[count] = at;
+                count += 1;
+            };
+        }
+        return .{ .index = index, .cause = cause, .stuck = stuck[0..count] };
     }
     return null;
 }
 
-const Pending = struct { file: Io.File.Atomic, permissions: Io.File.Permissions };
+/// `stat` is that of the file that is replaced.
+const Pending = struct { file: Io.File.Atomic, stat: Io.File.Stat };
 
 fn prepare(io: Io, root: Io.Dir, path: []const u8, text: []const u8, permissions: Io.File.Permissions) !Io.File.Atomic {
     var file = try root.createFileAtomic(io, path, .{ .replace = true, .permissions = permissions });
     errdefer file.deinit(io);
     try file.file.writeStreamingAll(io, text);
+    // INVARIANT: the umask cuts the mode of a new file, so it is set again on the open one.
+    if (@hasDecl(Io.File.Permissions, "fromMode")) try file.file.setPermissions(io, permissions);
     try file.file.sync(io);
     return file;
 }
 
 fn restore(io: Io, root: Io.Dir, change: *const Change, permissions: Io.File.Permissions) !void {
+    if (!holds(io, root, change.path, change.after, null)) return error.ChangedMeanwhile;
     var file = try prepare(io, root, change.path, change.before, permissions);
     defer file.deinit(io);
     try file.replace(io);
 }
 
-fn isUnchanged(arena: Allocator, io: Io, root: Io.Dir, change: *const Change) Allocator.Error!bool {
-    var scratch: std.heap.ArenaAllocator = .init(arena);
-    defer scratch.deinit();
-    const text = paths.load(io, scratch.allocator(), root, change.path, plan.MAX_FILE_BYTES) catch |err| switch (err) {
-        error.OutOfMemory => |e| return e,
-        else => return false,
-    };
-    return std.mem.eql(u8, text, change.before);
+/// Whether the file at `path` has this text, and is still the one of `stat`. Needs no
+/// memory, so that it cannot fail between two renames for want of it.
+fn holds(io: Io, root: Io.Dir, path: []const u8, text: []const u8, stat: ?*const Io.File.Stat) bool {
+    const now = paths.statPlain(io, root, path) catch return false;
+    if (stat) |old| {
+        if (now.inode != old.inode or now.mtime.nanoseconds != old.mtime.nanoseconds or !std.meta.eql(now.permissions, old.permissions)) return false;
+    }
+    if (now.size != text.len) return false;
+    var file = root.openFile(io, path, .{ .follow_symlinks = false }) catch return false;
+    defer file.close(io);
+    var buffer: [16 * 1024]u8 = undefined;
+    var at: usize = 0;
+    while (true) {
+        const count = file.readPositionalAll(io, &buffer, at) catch return false;
+        if (!std.mem.startsWith(u8, text[at..], buffer[0..count])) return false;
+        at += count;
+        if (count < buffer.len) return at == text.len;
+    }
 }
 
 const testing = std.testing;
@@ -100,6 +118,8 @@ pub const Faulty = struct {
     /// The renames that fail, counted from zero.
     first: usize,
     count: usize,
+    /// What another process writes right before the rename `at`.
+    intruder: ?struct { at: usize, change: Change, dir: Io.Dir } = null,
 
     var self: *Faulty = undefined;
 
@@ -112,6 +132,9 @@ pub const Faulty = struct {
 
     fn rename(userdata: ?*anyopaque, old_dir: Io.Dir, old: []const u8, new_dir: Io.Dir, new: []const u8) Io.Dir.RenameError!void {
         defer self.renames += 1;
+        if (self.intruder) |*own| if (own.at == self.renames) {
+            own.dir.writeFile(testing.io, .{ .sub_path = own.change.path, .data = own.change.after }) catch return error.Unexpected;
+        };
         if (self.renames >= self.first and self.renames - self.first < self.count) return error.HardwareFailure;
         return testing.io.vtable.dirRename(userdata, old_dir, old, new_dir, new);
     }
@@ -190,6 +213,58 @@ test "a file that changed meanwhile, or is gone, stops everything" {
     const gone = Fixture.changes ++ [_]Change{.{ .path = "d", .before = "", .after = "x" }};
     try testing.expectEqualDeep(@as(?Failure, .{ .index = 3, .cause = .not_writable }), try commit(arena, testing.io, f.tmp.dir, &gone));
     try f.expect(.{ "a0", "b0", "mine" });
+}
+
+test "an edit between two renames is kept, and the files before it are undone" {
+    for (1..3) |edited| {
+        var f: Fixture = try .init();
+        defer f.deinit();
+        const change = Fixture.changes[edited];
+        var faulty: Faulty = .{ .vtable = undefined, .first = 0, .count = 0, .intruder = .{
+            .at = edited - 1,
+            .change = .{ .path = change.path, .before = change.before, .after = "me" },
+            .dir = f.tmp.dir,
+        } };
+        const failure = try commit(f.arena.allocator(), faulty.io(), f.tmp.dir, &Fixture.changes) orelse return error.EditLost;
+        try testing.expectEqualDeep(Failure{ .index = edited, .cause = .changed_meanwhile }, failure);
+        var wanted = [_][]const u8{ "a0", "b0", "c0" };
+        wanted[edited] = "me";
+        try f.expect(wanted);
+    }
+}
+
+test "the way back keeps an edit of a file that was already replaced" {
+    var f: Fixture = try .init();
+    defer f.deinit();
+    var faulty: Faulty = .{ .vtable = undefined, .first = 1, .count = 1, .intruder = .{
+        .at = 1,
+        .change = .{ .path = "a", .before = "a1", .after = "me" },
+        .dir = f.tmp.dir,
+    } };
+    const failure = try commit(f.arena.allocator(), faulty.io(), f.tmp.dir, &Fixture.changes) orelse return error.EditLost;
+    try testing.expectEqualDeep(Failure{ .index = 1, .cause = .not_renamed, .stuck = &.{0} }, failure);
+    try f.expect(.{ "me", "b0", "c0" });
+}
+
+test "a file that is longer than one read is compared as a whole" {
+    var f: Fixture = try .init();
+    defer f.deinit();
+    var text: [40_000:0]u8 = @splat('x');
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "a", .data = &text });
+    try testing.expect(holds(testing.io, f.tmp.dir, "a", &text, null));
+    text[39_999] = 'y';
+    try testing.expect(!holds(testing.io, f.tmp.dir, "a", &text, null));
+}
+
+test "the umask takes no permissions away" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var f: Fixture = try .init();
+    defer f.deinit();
+    try f.tmp.dir.setFilePermissions(testing.io, "a", .fromMode(0o755), .{});
+    const umask = std.os.linux.syscall1(.umask, 0o077);
+    defer _ = std.os.linux.syscall1(.umask, umask);
+    try testing.expectEqual(null, try commit(f.arena.allocator(), testing.io, f.tmp.dir, Fixture.changes[0..1]));
+    try testing.expectEqual(0o755, (try f.tmp.dir.statFile(testing.io, "a", .{})).permissions.toMode() & 0o777);
 }
 
 test "permissions are kept" {

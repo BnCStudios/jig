@@ -14,6 +14,12 @@ pub const SNIFF_BYTES: usize = 8000;
 /// Largest text that is repaired in memory. A scan needs none, and has no limit.
 pub const MAX_TEXT_BYTES: usize = 16 * 1024 * 1024;
 
+/// Bytes to other programs, even where they look like text. A plain PPM has none that
+/// give it away.
+const binary_extensions = [_][]const u8{
+    ".ppm", ".pgm",  ".pbm", ".pnm", ".pam", ".png", ".jpg", ".jpeg", ".gif",  ".webp",  ".ico", ".bmp",
+    ".bin", ".wasm", ".pdf", ".zip", ".gz",  ".xz",  ".zst", ".tar",  ".woff", ".woff2", ".ttf",
+};
 /// Written for Windows, which may want CRLF in them.
 const crlf_extensions = [_][]const u8{ ".bat", ".cmd", ".ps1" };
 /// Where a space or a tab at the end of a line says something.
@@ -36,11 +42,12 @@ pub const Options = struct {
     has_dashes: bool = true,
     has_crlf: bool = true,
     has_trailing_whitespace: bool = true,
-    /// Lines of Zig strings, which start with `\\`, keep the spaces at their end.
+    /// Lines of Zig strings, from `\\` on, keep the spaces at their end.
     is_zig: bool = false,
 
     /// Without what files like `path` may have.
     pub fn forPath(self: Options, path: []const u8) Options {
+        if (hasExtension(path, &binary_extensions)) return .{ .has_dashes = false, .has_crlf = false, .has_trailing_whitespace = false };
         var options = self;
         if (hasExtension(path, &crlf_extensions)) options.has_crlf = false;
         if (hasExtension(path, &space_extensions)) options.has_trailing_whitespace = false;
@@ -57,6 +64,31 @@ fn hasExtension(path: []const u8, extensions: []const []const u8) bool {
 
 pub fn isBinary(bytes: []const u8) bool {
     return std.mem.findScalar(u8, bytes[0..@min(bytes.len, SNIFF_BYTES)], 0) != null;
+}
+
+/// Whether a repair can be trusted with a file. In bytes that are no UTF-8 text, what
+/// looks like a line end or a dash can be something else.
+pub fn isRepairable(bytes: []const u8) bool {
+    return std.mem.findScalar(u8, bytes, 0) == null and std.unicode.utf8ValidateSlice(bytes);
+}
+
+/// Whether a line of Zig ends in a string that starts with `\\`, which can come after
+/// code. The same bytes in a comment, a string or a character start none.
+fn endsInZigString(line: []const u8) bool {
+    var quote: ?u8 = null;
+    var at: usize = 0;
+    while (at < line.len) : (at += 1) {
+        const byte = line[at];
+        if (quote) |end| {
+            if (byte == '\\') at += 1 else if (byte == end) quote = null;
+        } else switch (byte) {
+            '"', '\'' => quote = byte,
+            '/' => if (std.mem.startsWith(u8, line[at..], "//")) return false,
+            '\\' => if (std.mem.startsWith(u8, line[at..], "\\\\")) return true,
+            else => {},
+        }
+    }
+    return false;
 }
 
 /// Goes through the issues of a text in order, without memory of its own.
@@ -117,7 +149,7 @@ pub const Scanner = struct {
         self.at = start;
         self.next_start = if (newline) |at| at + 1 else null;
 
-        const is_string = self.options.is_zig and std.mem.startsWith(u8, std.mem.trimStart(u8, line, " \t"), "\\\\");
+        const is_string = self.options.is_zig and endsInZigString(line);
         const has_spaces = self.options.has_trailing_whitespace and !is_string;
         // INVARIANT: A return without a newline after it ends no line.
         const has_returns = self.options.has_crlf and newline != null;
@@ -215,6 +247,29 @@ test "what a kind of file needs is kept" {
     try expectFixed("a.tsv", "a\t\n", "a\t\n", &.{});
     try expectFixed("a.zig", "    \\\\ a  \r\nb  \n", "    \\\\ a  \nb\n", &.{ .crlf, .trailing_whitespace });
     try expectFixed("a.c", "\\\\ a  \n", "\\\\ a\n", &.{.trailing_whitespace});
+}
+
+test "a Zig string after code keeps the spaces at its end" {
+    for ([_][]const u8{
+        "const s = \\\\hello  \n;\n",
+        "const s = \\\\hello  ;  \n;\n",
+        "f(\"//\", '\"', \\\\a \t\n);\n",
+        "f(\"\\\"\", '\\'', \\\\ // a \n);\n",
+    }) |text| try expectFixed("a.zig", text, text, &.{});
+    try expectFixed("a.zig", "const s = \\\\hello  \r\n;\n", "const s = \\\\hello  \n;\n", &.{.crlf});
+    for ([_][2][]const u8{
+        .{ "a // \\\\ b  \n", "a // \\\\ b\n" },
+        .{ "f(\"\\\\\"); \n", "f(\"\\\\\");\n" },
+        .{ "f('\\\\'); \n", "f('\\\\');\n" },
+        .{ "a / b; \n", "a / b;\n" },
+    }) |case| try expectFixed("a.zig", case[0], case[1], &.{.trailing_whitespace});
+}
+
+test "a file that other programs read as bytes has nothing to repair" {
+    const text = "P3 \r\n\u{2014}\n";
+    for ([_][]const u8{ "a.ppm", "a.PGM", "a.pbm", "a.png", "a.bin" }) |path| try expectFixed(path, text, text, &.{});
+    try testing.expect(isRepairable("a \u{2014}\r\n"));
+    for ([_][]const u8{ "a\xFF \n", "\xE9\n", "\xE2\x80", "a\x00", &(@as([SNIFF_BYTES]u8, @splat('a')) ++ .{0}) }) |bytes| try testing.expect(!isRepairable(bytes));
 }
 
 test "positions count bytes" {

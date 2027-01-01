@@ -387,6 +387,36 @@ test "repairs are shown first, and made only with --fix" {
     try testing.expect(std.mem.find(u8, again.stderr, "fixed 0 places in 0 files\n") != null);
 }
 
+test "a file that is binary by attribute, name or content is never repaired" {
+    const f: *Fixture = try .init();
+    defer f.deinit();
+    const arena = f.arena.allocator();
+    try f.write(".gitattributes", "* text=auto eol=lf\n*.raw binary\n/data/** binary\n");
+    const text = "P3 \r\n\u{2014} \n";
+    const latin1 = "caf\xE9 \n";
+    const files = [_][2][]const u8{ .{ "a.raw", text }, .{ "data/b c.txt", text }, .{ "a.ppm", text }, .{ "latin1.txt", latin1 } };
+    for (files) |file| try f.write(file[0], file[1]);
+    try f.write("a.txt", text);
+
+    const listed = try f.check(&.{"--diagnostics-format=json"});
+    try testing.expectEqual(1, listed.code);
+    for (files) |file| {
+        var lines = std.mem.tokenizeScalar(u8, listed.stdout, '\n');
+        while (lines.next()) |line| if (std.mem.find(u8, line, file[0]) != null) {
+            try testing.expectEqualStrings("latin1.txt", file[0]);
+            try testing.expectEqual(null, std.mem.find(u8, line, "fixit"));
+        };
+    }
+    const fixed = try f.check(&.{"--fix"});
+    try testing.expectEqual(1, fixed.code);
+    try testing.expectEqualStrings("latin1.txt:1: spaces or tabs at the end of the line\nrepo-check: fixed 4 places in 1 files\nrepo-check: 12 files, 1 findings\n", fixed.stdout);
+    try testing.expect(std.mem.find(u8, fixed.stderr, "not looked at for repairs: latin1.txt: the file is not UTF-8 text\n") != null);
+    for (files ++ .{[2][]const u8{ "a.txt", "P3\n-\n" }}) |file| {
+        errdefer std.debug.print("{s}\n", .{file[0]});
+        try testing.expectEqualStrings(file[1], try f.tmp.dir.readFileAlloc(testing.io, try std.mem.concat(arena, u8, &.{ "repo/", file[0] }), arena, .limited(64)));
+    }
+}
+
 test "a preview does not print a line with a hidden term" {
     const f: *Fixture = try .init();
     defer f.deinit();

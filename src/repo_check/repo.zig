@@ -68,6 +68,8 @@ pub fn checkRepo(gpa: Allocator, io: Io, arena: Allocator, settings: *const Sett
     const files = try arena.alloc(rules.File, tracked.len);
     for (files, tracked) |*file, entry| file.* = entry.file;
     var options = settings.rules;
+    const binary_paths = try binaryPaths(gpa, io, arena, settings, top, log);
+    options.binary_paths = &binary_paths;
     if (options.origin_slug == null) {
         if (originSlug(gpa, io, arena, settings, top)) |slug| options.origin_slug = slug;
     }
@@ -142,7 +144,11 @@ pub fn fix(gpa: Allocator, io: Io, arena: Allocator, settings: *const Settings, 
     var root = try Io.Dir.cwd().openDir(io, top, .{});
     defer root.close(io);
     var file_paths: std.ArrayList([]const u8) = .empty;
-    for (tracked) |entry| if (entry.file.mode == .regular or entry.file.mode == .executable) try file_paths.append(arena, entry.file.path);
+    const binary_paths = try binaryPaths(gpa, io, arena, settings, top, log);
+    for (tracked) |entry| {
+        if (entry.file.mode != .regular and entry.file.mode != .executable) continue;
+        if (!binary_paths.contains(entry.file.path)) try file_paths.append(arena, entry.file.path);
+    }
 
     const is_blind = settings.rules.is_value_blind;
     const plan = try fixits.plan(gpa, arena, io, root, file_paths.items, settings.rules.fixits());
@@ -155,6 +161,15 @@ pub fn fix(gpa: Allocator, io: Io, arena: Allocator, settings: *const Settings, 
     const failure = try plan.commit(arena, io, root) orelse return result;
     try log.print("repo-check: cannot repair {s}: {t}; {d} files stay repaired\n", .{ if (is_blind) "a file" else plan.changes[failure.index].path, failure.cause, failure.stuck.len });
     return error.NotRepaired;
+}
+
+/// The tracked files that have the attribute `binary`, as `git` reads it from all its sources.
+fn binaryPaths(gpa: Allocator, io: Io, arena: Allocator, settings: *const Settings, top: []const u8, log: *Io.Writer) !std.StringHashMapUnmanaged(void) {
+    var found: std.StringHashMapUnmanaged(void) = .empty;
+    const listing = try git(gpa, io, arena, settings, top, &.{ "ls-files", "-z", "--", ":(attr:binary)" }, log);
+    var file_paths = std.mem.tokenizeScalar(u8, listing, 0);
+    while (file_paths.next()) |path| try found.put(arena, path, {});
+    return found;
 }
 
 /// Where the contents of tracked files come from, which is the same for every rule.

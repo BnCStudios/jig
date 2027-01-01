@@ -39,6 +39,8 @@ pub const Options = struct {
     allow_trailing_whitespace: bool = false,
     /// Report every place that has a repair, and not one for each line or file.
     lists_fixits: bool = false,
+    /// Files with the attribute `binary`, whose dashes and line ends are only bytes.
+    binary_paths: ?*const std.StringHashMapUnmanaged(void) = null,
     skip_zig: bool = false,
     max_readme_bytes: usize = DEFAULT_MAX_README_BYTES,
     max_agents_bytes: usize = DEFAULT_MAX_AGENTS_BYTES,
@@ -432,6 +434,8 @@ pub const Checker = struct {
     /// Problems with one safe repair. A person wants to hear of a line once, and of line
     /// ends once in a file, but a tool wants every place.
     fn checkFixable(self: *Checker, path: []const u8, text: []const u8) Allocator.Error!void {
+        if (self.options.binary_paths) |binary| if (binary.contains(path)) return;
+        const can_repair = fixit.isRepairable(text);
         const lists_all = self.options.lists_fixits;
         var last_lines: std.EnumArray(Rule, usize) = .initFill(0);
         var scanner: fixit.Scanner = .init(text, self.options.fixits().forPath(path));
@@ -452,7 +456,7 @@ pub const Checker = struct {
             }});
             const finding = &self.findings.items[self.findings.items.len - 1];
             finding.col = found.col;
-            finding.fixit = found.edit;
+            if (can_repair) finding.fixit = found.edit;
         }
     }
 

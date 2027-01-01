@@ -157,6 +157,13 @@ pub fn main(init: std.process.Init) !u8 {
 
 fn run(gpa: Allocator, arena: Allocator, io: Io, arguments: *const Arguments, out: *Io.Writer, log: *Io.Writer) !u8 {
     var fixes: Fixes = .{};
+    // INVARIANT: every path is looked at before the first repair, so a bad one changes nothing.
+    if (arguments.fix != .none) for (arguments.paths()) |path| {
+        rejectLinks(io, arena, normalizeRoot(path)) catch |err| {
+            try log.print("static-check: {s}: {t}\n", .{ path, err });
+            return 2;
+        };
+    };
     if (arguments.fix != .none) for (arguments.paths()) |path| {
         fixRoot(gpa, arena, io, path, arguments.fix == .dry_run, &fixes, log) catch |err| {
             try log.print("static-check: {s}: {t}\n", .{ path, err });
@@ -187,6 +194,28 @@ fn run(gpa: Allocator, arena: Allocator, io: Io, arguments: *const Arguments, ou
 
 const Fixes = struct { places: usize = 0, files: usize = 0, diff: std.ArrayList(u8) = .empty };
 
+/// Repairs stay in the tree that a path names, so it must not lead through a link. Of an
+/// absolute path outside the current directory only the end counts, since a system
+/// can have links above it, as macOS has for `/tmp`.
+fn rejectLinks(io: Io, arena: Allocator, root: []const u8) !void {
+    const cwd = Io.Dir.cwd();
+    if (!std.fs.path.isAbsolute(root)) return rejectLinksBelow(io, cwd, root);
+    const path = try std.fs.path.resolve(arena, &.{root});
+    const here = try cwd.realPathFileAlloc(io, ".", arena);
+    if (std.mem.cutPrefix(u8, path, here)) |rest| {
+        if (rest.len == 0) return;
+        if (std.fs.path.isSep(rest[0])) return rejectLinksBelow(io, cwd, rest[1..]);
+    }
+    if ((try cwd.statFile(io, path, .{ .follow_symlinks = false })).kind == .sym_link) return error.LinkInPath;
+}
+
+fn rejectLinksBelow(io: Io, dir: Io.Dir, path: []const u8) !void {
+    for (1..path.len + 1) |end| {
+        if (end < path.len and !std.fs.path.isSep(path[end])) continue;
+        if ((try dir.statFile(io, path[0..end], .{ .follow_symlinks = false })).kind == .sym_link) return error.LinkInPath;
+    }
+}
+
 /// Repairs the text of a file, or of every `.zig` file below a directory, or adds to
 /// `fixes` what that would change.
 fn fixRoot(gpa: Allocator, arena: Allocator, io: Io, raw_root: []const u8, is_dry_run: bool, fixes: *Fixes, log: *Io.Writer) !void {
@@ -195,7 +224,7 @@ fn fixRoot(gpa: Allocator, arena: Allocator, io: Io, raw_root: []const u8, is_dr
     if (files.len == 0) return error.NoZigFiles;
     const is_file = files.len == 1 and files[0].len == root.len;
     const base = if (is_file) std.fs.path.dirname(root) orelse "." else root;
-    var dir = try Io.Dir.cwd().openDir(io, base, .{});
+    var dir = try Io.Dir.cwd().openDir(io, base, .{ .follow_symlinks = is_file });
     defer dir.close(io);
     const relative = try arena.alloc([]const u8, files.len);
     for (relative, files) |*to, file| to.* = if (is_file) std.fs.path.basename(file) else std.mem.trimStart(u8, file[root.len..], "/\\");
@@ -486,6 +515,47 @@ test "repairs are listed and shown first, and made only with --fix" {
     try std.testing.expectEqual(1, try run(gpa, arena, io, &arguments, &out.writer, &log.writer));
     try std.testing.expect(std.mem.find(u8, out.written(), "/app/a.zig\n") != null);
     try std.testing.expect(std.mem.find(u8, out.written(), "+// a - b\n") != null);
+}
+
+test "repairs do not follow links, and one linked path stops all of them" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text = "const a = 1; \n";
+    for ([_][]const u8{ "app/.git", "app/lib", "outside/deep" }) |path| try tmp.dir.createDirPath(io, path);
+    const files = [_][]const u8{ "app/lib/a.zig", "outside/b.zig", "outside/deep/c.zig" };
+    for (files) |path| try tmp.dir.writeFile(io, .{ .sub_path = path, .data = text });
+    tmp.dir.symLink(io, "../outside", "app/src", .{ .is_directory = true }) catch return error.SkipZigTest;
+    tmp.dir.symLink(io, "../../outside", "app/lib/linked.zig", .{ .is_directory = true }) catch return error.SkipZigTest;
+    tmp.dir.symLink(io, "../outside/b.zig", "app/b.zig", .{}) catch return error.SkipZigTest;
+    const app = try tmp.dir.realPathFileAlloc(io, "app", arena);
+
+    for ([_][]const u8{ "src", "src/", "src/.", "b.zig" }) |name| for ([_][]const u8{ "--fix", "--fix-dry-run" }) |option| {
+        var arguments: Arguments = .{};
+        const linked = try std.mem.concat(arena, u8, &.{ app, "/", name });
+        try arguments.parse(&.{ option, try std.fs.path.join(arena, &.{ app, "lib" }), linked });
+        var out: Io.Writer.Allocating = .init(arena);
+        var log: Io.Writer.Allocating = .init(arena);
+        errdefer std.debug.print("{s}: {s}\n", .{ name, log.written() });
+        try std.testing.expectEqual(2, try run(gpa, arena, io, &arguments, &out.writer, &log.writer));
+        try std.testing.expect(std.mem.endsWith(u8, log.written(), ": LinkInPath\n"));
+        for (files) |path| try std.testing.expectEqualStrings(text, try tmp.dir.readFileAlloc(io, path, arena, .limited(64)));
+    };
+    for ([_][]const u8{ "app/src", "app/src/deep", "app/src/." }) |path| try std.testing.expectError(error.LinkInPath, rejectLinksBelow(io, tmp.dir, path));
+    for ([_][]const u8{ "app/lib", "app/lib/../lib", "app/lib/a.zig" }) |path| try rejectLinksBelow(io, tmp.dir, path);
+
+    var arguments: Arguments = .{};
+    try arguments.parse(&.{ "--fix", app });
+    var out: Io.Writer.Allocating = .init(arena);
+    var log: Io.Writer.Allocating = .init(arena);
+    _ = try run(gpa, arena, io, &arguments, &out.writer, &log.writer);
+    for (files, [_][]const u8{ "const a = 1;\n", text, text }) |path, wanted| {
+        try std.testing.expectEqualStrings(wanted, try tmp.dir.readFileAlloc(io, path, arena, .limited(64)));
+    }
 }
 
 test "walk finds nested files in order, skips caches, and honors project-relative exemptions" {

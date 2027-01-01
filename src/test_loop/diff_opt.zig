@@ -51,19 +51,17 @@ pub const Command = struct {
     pub fn init(arena: Allocator, argv: []const []const u8, mode: Mode, cache: []const u8) (Allocator.Error || CommandError)!Command {
         var own: std.ArrayList([]const u8) = .empty;
         var aliases: std.ArrayList([2][]const u8) = .empty;
-        const end = for (argv, 0..) |arg, index| {
-            if (std.mem.eql(u8, arg, "--")) break index;
-        } else argv.len;
-
-        const has_place = for (argv) |arg| {
+        const end = runtimeStart(argv);
+        const has_place = for (argv[0..end]) |arg| {
             if (std.mem.find(u8, arg, placeholder) != null) break true;
         } else false;
         if (has_place) {
-            for (argv) |arg| {
+            for (argv[0..end]) |arg| {
                 const filled = try std.mem.replaceOwned(u8, arena, arg, placeholder, @tagName(mode));
                 if (!std.mem.eql(u8, arg, filled)) try aliases.append(arena, .{ filled, arg });
                 try own.append(arena, filled);
             }
+            try own.appendSlice(arena, argv[end..]);
             return .{ .argv = own.items, .aliases = aliases.items };
         }
 
@@ -90,6 +88,16 @@ pub const Command = struct {
         return .{ .argv = own.items, .aliases = aliases.items };
     }
 
+    /// Where the arguments start that `zig` passes on to the program: at the first `--`
+    /// after it. A `--` of a wrapper before it, or of a command without it, is no such place.
+    fn runtimeStart(argv: []const []const u8) usize {
+        var is_after_zig = false;
+        return for (argv, 0..) |arg, index| {
+            if (is_after_zig and std.mem.eql(u8, arg, "--")) break index;
+            if (std.mem.eql(u8, std.fs.path.basename(arg), "zig")) is_after_zig = true;
+        } else argv.len;
+    }
+
     /// The end of the path, since `zig build` prints it relative to where it runs.
     fn nameOf(cache: []const u8) []const u8 {
         const parent = std.fs.path.dirname(cache) orelse return cache;
@@ -107,7 +115,7 @@ pub const Command = struct {
     /// `o/<hash>`, where the compiler keeps a binary, and the value of `--seed=0x`.
     fn normalize(self: *const Command, arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
         var named = text;
-        for (self.aliases) |alias| named = try std.mem.replaceOwned(u8, arena, named, alias[0], alias[1]);
+        for (self.aliases) |alias| named = try replaceWhole(arena, named, alias[0], alias[1]);
         var out: std.ArrayList(u8) = .empty;
         var at: usize = 0;
         while (at < named.len) {
@@ -130,6 +138,31 @@ pub const Command = struct {
         return out.items;
     }
 };
+
+/// Replaces `name` where it is not a part of a longer word, as `Debug` is of `Debugging`.
+fn replaceWhole(arena: Allocator, text: []const u8, name: []const u8, with: []const u8) Allocator.Error![]const u8 {
+    std.debug.assert(name.len > 0);
+    var out: std.ArrayList(u8) = .empty;
+    var copied: usize = 0;
+    var at: usize = 0;
+    while (std.mem.findPos(u8, text, at, name)) |start| {
+        const end = start + name.len;
+        const is_part = (start > 0 and isWord(text[start - 1]) and isWord(name[0])) or
+            (end < text.len and isWord(text[end]) and isWord(name[name.len - 1]));
+        at = if (is_part) start + 1 else end;
+        if (is_part) continue;
+        try out.appendSlice(arena, text[copied..start]);
+        try out.appendSlice(arena, with);
+        copied = end;
+    }
+    try out.appendSlice(arena, text[copied..]);
+    return out.items;
+}
+
+/// Letters beyond ASCII count too.
+fn isWord(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or byte == '_' or byte >= 0x80;
+}
 
 pub const Stream = enum { stdout, stderr };
 
@@ -365,10 +398,16 @@ test "the mode goes where the command takes it" {
     try expectCommand(&.{ "zig", "build", "-Doptimize=ReleaseFast", "--seed=7", "--cache-dir", "d" }, &.{ "zig", "build", "--seed=7", "--cache-dir", "d" });
     try expectCommand(&.{ "./t.sh", "x=ReleaseFast" }, &.{ "./t.sh", "x={optimize}" });
     try expectCommand(&.{ "zig", "build", "-Dmode=ReleaseFast" }, &.{ "zig", "build", "-Dmode={optimize}" });
+    try expectCommand(&.{ "zig", "test", "-OReleaseFast", "a.zig", "--", "{optimize}" }, &.{ "zig", "test", "a.zig", "--", "{optimize}" });
+    try expectCommand(&.{ "zig", "test", "-OReleaseFast", "a.zig", "--", "{optimize}" }, &.{ "zig", "test", "-O{optimize}", "a.zig", "--", "{optimize}" });
+    try expectCommand(&.{ "zig", "build", "-Doptimize=ReleaseFast", "--seed=0", "--cache-dir", "/c", "run", "--", "{optimize}" }, &.{ "zig", "build", "run", "--", "{optimize}" });
+    try expectCommand(&.{ "env", "--", "zig", "test", "-OReleaseFast" }, &.{ "env", "--", "zig", "test", "-O{optimize}" });
+    try expectCommand(&.{ "./t.sh", "--", "ReleaseFast" }, &.{ "./t.sh", "--", "{optimize}" });
     const Case = struct { CommandError, []const []const u8 };
     for ([_]Case{
         .{ error.NoPlaceForMode, &.{"./t.sh"} },
         .{ error.NoPlaceForMode, &.{"zig"} },
+        .{ error.NoPlaceForMode, &.{ "env", "zig", "test", "a.zig", "--", "{optimize}" } },
         .{ error.NoPlaceForMode, &.{ "zig", "fmt", "a.zig" } },
         .{ error.ModeAlreadySet, &.{ "zig", "test", "-O", "safe", "a.zig" } },
         .{ error.ModeAlreadySet, &.{ "zig", "test", "-OReleaseSafe", "a.zig" } },
@@ -387,6 +426,19 @@ test "only what has to differ is made equal" {
         "/tmp/{cache}/o/{hash}/test --cache-dir=./tmp/{cache} --seed=0x{seed} -Doptimize={optimize} Debug 0xff /o/abc /o",
         try command.normalize(arena, "/tmp/x1/Debug/o/" ++ hash ++ "/test --cache-dir=./tmp/x1/Debug --seed=0x1F -Doptimize=Debug Debug 0xff /o/abc /o"),
     );
+}
+
+test "a word that only contains a mode is compared as it is" {
+    var f: Fixture = .init();
+    defer f.deinit();
+    const same = try f.sh("echo Debugging preReleaseFast ReleaseSafe_x \"[$1]\" x=$1", 30_000);
+    try testing.expect(same.passed());
+    try testing.expectEqualStrings("Debugging preReleaseFast ReleaseSafe_x [{optimize}] x={optimize}\n", same.outcomes[0].output.get(.stdout));
+    const other = try f.sh("echo ${1}ging", 30_000);
+    try testing.expectEqual(2, other.differences.len);
+    const arena = f.arena.allocator();
+    try testing.expectEqualStrings("Debug\u{E9} * *", try replaceWhole(arena, "Debug\u{E9} Debug Debug", "Debug", "*"));
+    try testing.expectEqualStrings("a-ODebugger a*", try replaceWhole(arena, "a-ODebugger a-ODebug", "-ODebug", "*"));
 }
 
 test "a command that does the same in every mode passes" {

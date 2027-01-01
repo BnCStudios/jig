@@ -651,6 +651,7 @@ fn clipUtf8(bytes: []const u8, limit: usize) []const u8 {
 fn checkText(text: []const u8, path: ?[]const u8, options: Options, report: *Report) void {
     if (!options.rules.no_em_dash and !options.text_fixits) return;
     var scanner: fixit.Scanner = .init(text, .{ .has_crlf = options.text_fixits, .has_trailing_whitespace = options.text_fixits, .is_zig = true });
+    const can_repair = fixit.isRepairable(text);
     while (scanner.next()) |found| {
         const rule: Rule, const message = switch (found.kind) {
             .em_dash => .{ .no_em_dash, "em dash U+2014 in source; use '-' or ':'" },
@@ -667,7 +668,7 @@ fn checkText(text: []const u8, path: ?[]const u8, options: Options, report: *Rep
             .column = @intCast(found.col),
             .message = message,
             .subject = "",
-            .fixit = found.edit,
+            .fixit = if (can_repair) found.edit else null,
         });
     }
 }

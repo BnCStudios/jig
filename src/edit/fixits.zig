@@ -63,6 +63,10 @@ pub fn plan(gpa: Allocator, arena: Allocator, io: Io, root: Io.Dir, file_paths: 
         if (fixit.isBinary(text)) continue;
         const edits = try fixit.editsOf(scratch.allocator(), text, options.forPath(path));
         if (edits.len == 0) continue;
+        if (!fixit.isRepairable(text)) {
+            try skipped.append(arena, .{ .path = path, .reason = "the file is not UTF-8 text" });
+            continue;
+        }
         edit_count += edits.len;
         try changes.append(arena, .{
             .path = path,
@@ -102,6 +106,25 @@ test "a plan changes nothing until it is committed, and then only what it found"
     try testing.expectEqualStrings("a - b\nc\n", try tmp.dir.readFileAlloc(io, "dirty", arena, .limited(64)));
     try testing.expectEqualStrings("\x00 \r\n", try tmp.dir.readFileAlloc(io, "bin", arena, .limited(64)));
     try testing.expectEqual(0, (try plan(testing.allocator, arena, io, tmp.dir, &names, .{})).changes.len);
+}
+
+test "bytes that are no text are left alone" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    const names = [_][]const u8{ "a.ppm", "latin1.txt", "late.txt" };
+    const late: [fixit.SNIFF_BYTES]u8 = @splat('a');
+    const texts = [_][]const u8{ "P6 1 1 255\n\r\n ", "caf\xE9 \r\n", late ++ "\x00 \r\n" };
+    for (names, texts) |name, text| try tmp.dir.writeFile(io, .{ .sub_path = name, .data = text });
+    const found = try plan(testing.allocator, arena, io, tmp.dir, &names, .{});
+    try testing.expectEqual(0, found.edits);
+    try testing.expectEqual(2, found.skipped.len);
+    try testing.expectEqualStrings("latin1.txt", found.skipped[0].path);
+    try testing.expectEqual(null, try found.commit(arena, io, tmp.dir));
+    for (names, texts) |name, text| try testing.expectEqualStrings(text, try tmp.dir.readFileAlloc(io, name, arena, .limited(16 * 1024)));
 }
 
 test "a file that changed after the plan is left alone" {

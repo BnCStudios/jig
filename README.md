@@ -92,11 +92,11 @@ With a compiler that has `--emit-mutants=`, `ztest witness` compiles a plain `zi
 
 ### Optimization Modes (`ztest diff-opt`)
 
-`ztest diff-opt -- <cmd>` runs a `zig test`, `zig run` or `zig build` in `Debug`, `ReleaseSafe` and `ReleaseFast`, and exits `1` when a mode differs in exit status, stdout or stderr, or when all fail. Other commands take the mode at `{optimize}`. Only cache hashes, seeds and the mode's own arguments are ignored, so output with times or addresses diverges.
+`ztest diff-opt -- <cmd>` runs a `zig test`, `zig run` or `zig build` in `Debug`, `ReleaseSafe` and `ReleaseFast`, and exits `1` when a mode differs in exit status, stdout or stderr, or when all fail. Other commands take the mode at `{optimize}`, before the `--` of `zig`. Only cache hashes, seeds and the mode's own arguments are ignored, so output with times or addresses diverges.
 
 ### Diagnostics and Repairs (`repo-check`, `static-check`)
 
-`--diagnostics-format=json` prints one object per line with `file`, `line`, `col`, `rule` and `message`, and where there is a safe repair, a `fixit` with `start`, `end` and `replacement` in bytes. `--fix` applies these to the working tree: en and em dashes to `-`, CRLF to LF, and no spaces at line ends. `--fix-dry-run` prints them and a diff, and writes nothing. `repo-check` fails for trailing whitespace unless `--allow-trailing-whitespace` is given; Markdown, CSV, TSV, patches and Zig string lines keep theirs.
+`--diagnostics-format=json` prints one object per line with `file`, `line`, `col`, `rule` and `message`, and where there is a safe repair, a `fixit` with `start`, `end` and `replacement` in bytes. `--fix` applies these to the working tree: en and em dashes to `-`, CRLF to LF, and no spaces at line ends. `--fix-dry-run` prints them and a diff, and writes nothing. `repo-check` fails for trailing whitespace unless `--allow-trailing-whitespace` is given; Markdown, CSV, TSV, patches and Zig string lines keep theirs. Files that are not UTF-8, have a binary extension or, for `repo-check`, the Git attribute `binary` are never repaired, and `static-check` refuses to repair through a symlink.
 
 ### Struct Layout (`jig.layout`)
 
