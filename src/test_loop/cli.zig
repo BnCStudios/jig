@@ -1,11 +1,13 @@
 //! `ztest` command line: skip test commands whose inputs already passed, list
-//! tests, run one test, and check that tests catch mutations of changed lines.
+//! tests, run one test, check that tests catch mutations of changed lines, and compare
+//! what a test command does in each optimization mode.
 
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const cache = @import("cache.zig");
 const compiler_ns = @import("compiler.zig");
+const diff_opt = @import("diff_opt.zig");
 const failure_record = @import("failure_record.zig");
 const filter_evidence = @import("filter_evidence.zig");
 const near_names = @import("near_names.zig");
@@ -37,6 +39,7 @@ const usage =
     \\                [--seed <n>] [--timeout-ms <n>] [--format text|json]
     \\  ztest witness (--range <file:start-end>... | --diff <file|->) --cmd <test-cmd>
     \\                [--max-mutants <n>] [--timeout-ms <n>] [--format text|json]
+    \\  ztest diff-opt [--timeout-ms <n>] [--format text|json] -- <test-cmd...>
     \\
     \\cached runs <test-cmd> unless it already passed with the same command line,
     \\environment, tools, and project files, by content.
@@ -58,12 +61,26 @@ const usage =
     \\picks each mutant with ZIG_MUTANT_ID. Otherwise it rewrites the source and runs
     \\<test-cmd> for each mutant.
     \\
+    \\diff-opt runs <test-cmd> in Debug, ReleaseSafe and ReleaseFast, one after the other,
+    \\and compares exit status, stdout and stderr with those of Debug. A `zig test` or
+    \\`zig run` gets -O<mode>, and a `zig build` gets -Doptimize=<mode>. Any other command
+    \\has to say with {optimize} where the mode goes.
+    \\  --timeout-ms  for each mode, with its compilation (default: 600000)
+    \\
+    \\  Not compared are the arguments of the mode, the o/<hash> of a cache, and the value
+    \\  of --seed=0x. A `zig build` also gets --seed=0, and an empty --cache-dir for each
+    \\  mode, since it prints nothing for a test that passed before. Times, addresses and
+    \\  random values in the output of a test count as a difference, and so does the order
+    \\  of steps that run at the same time, for which `zig build` has -j1.
+    \\
     \\exit status:
     \\  cached exits like <test-cmd>, or with 0 when it is skipped. Otherwise:
     \\  0  success; for witness, no mutant survived or timed out, and at least one
-    \\     was killed unless there was nothing to mutate
+    \\     was killed unless there was nothing to mutate; for diff-opt, every mode
+    \\     passed and did the same
     \\  1  test failure; for witness, a mutant survived or timed out, or none of
-    \\     the tested mutants was killed
+    \\     the tested mutants was killed; for diff-opt, a mode diverged, or all
+    \\     modes fail in the same way
     \\  2  error, including a filter that matches no test, and a test command that
     \\     fails before any mutation or cannot be executed (exit 126 or 127) or
     \\     ends abnormally
@@ -106,6 +123,8 @@ const Cached = struct {
     const Path = struct { text: []const u8, is_output: bool };
 };
 
+const DiffOpt = struct { argv: []const [:0]const u8, timeout_ms: u32 = diff_opt.DEFAULT_TIMEOUT_MS, format: Format = .text };
+
 const Command = union(enum) {
     help,
     cached: Cached,
@@ -113,6 +132,7 @@ const Command = union(enum) {
     run: Run,
     run_one: RunOne,
     witness: Witness,
+    diff_opt: DiffOpt,
 };
 
 const ParseError = error{
@@ -161,6 +181,7 @@ fn parse(args: []const [:0]const u8) ParseError!Command {
     const verb = args[0];
     if (std.mem.eql(u8, verb, "--help") or std.mem.eql(u8, verb, "help")) return .help;
     if (std.mem.eql(u8, verb, "cached")) return parseCached(args[1..]);
+    if (std.mem.eql(u8, verb, "diff-opt")) return parseDiffOpt(args[1..]);
     const flags = allowed(verb) orelse return error.UnknownCommand;
 
     var binary: ?[]const u8 = null;
@@ -264,6 +285,28 @@ fn parseCached(args: []const [:0]const u8) ParseError!Command {
     return .{ .cached = request };
 }
 
+fn parseDiffOpt(args: []const [:0]const u8) ParseError!Command {
+    var request: DiffOpt = .{ .argv = &.{} };
+    var position: usize = 0;
+    while (position < args.len) : (position += 2) {
+        const arg = args[position];
+        if (std.mem.eql(u8, arg, "--help")) return .help;
+        if (std.mem.eql(u8, arg, "--")) {
+            request.argv = args[position + 1 ..];
+            break;
+        }
+        const flag = std.meta.stringToEnum(Flag, arg) orelse return error.UnknownOption;
+        if (flag != .@"--timeout-ms" and flag != .@"--format") return error.UnknownOption;
+        if (position + 1 == args.len) return error.MissingValue;
+        const value = args[position + 1];
+        if (flag == .@"--timeout-ms") {
+            request.timeout_ms = try parseInt(value, 1, runner.MAX_TIMEOUT_MS);
+        } else request.format = std.meta.stringToEnum(Format, value) orelse return error.InvalidValue;
+    }
+    if (request.argv.len == 0) return error.MissingOption;
+    return .{ .diff_opt = request };
+}
+
 fn parseInt(text: []const u8, min: u32, max: u32) error{InvalidValue}!u32 {
     const value = std.fmt.parseUnsigned(u32, text, 0) catch return error.InvalidValue;
     if (value < min or value > max) return error.InvalidValue;
@@ -336,6 +379,11 @@ fn dispatch(init: std.process.Init, out: *Io.Writer) !u8 {
             var stderr = Io.File.stderr().writerStreaming(init.io, &buffer);
             defer stderr.interface.flush() catch {};
             return checkMutants(init.gpa, init.io, options, out, &stderr.interface);
+        },
+        .diff_opt => |request| {
+            var stderr = Io.File.stderr().writerStreaming(init.io, &.{});
+            catchSignals();
+            return compareModes(init.gpa, init.arena.allocator(), init.io, .cwd(), init.environ_map, &request, out, &stderr.interface);
         },
     }
 }
@@ -927,6 +975,37 @@ fn checkMutants(
     return witnessStatus(&report);
 }
 
+fn compareModes(
+    gpa: Allocator,
+    arena: Allocator,
+    io: Io,
+    dir: Io.Dir,
+    environ: ?*const std.process.Environ.Map,
+    request: *const DiffOpt,
+    out: *Io.Writer,
+    errors: *Io.Writer,
+) !u8 {
+    const argv = try arena.alloc([]const u8, request.argv.len);
+    for (argv, request.argv) |*to, from| to.* = from;
+    const report = diff_opt.run(gpa, arena, io, &.{
+        .argv = argv,
+        .dir = dir,
+        .environ = environ,
+        .timeout_ms = request.timeout_ms,
+        .interrupt = &interrupt_flag,
+    }) catch |err| {
+        switch (err) {
+            error.ModeAlreadySet => try errors.writeAll("ztest: diff-opt chooses the optimization mode; leave it out of the command\n"),
+            error.NoPlaceForMode => try errors.writeAll("ztest: write " ++ diff_opt.placeholder ++ " where the command takes the optimization mode\n"),
+            error.OutputTooLarge => try errors.print("ztest: the command prints more than {d} bytes\n", .{diff_opt.MAX_OUTPUT_BYTES}),
+            else => try errors.print("ztest: cannot run {s}: {t}\n", .{ argv[0], err }),
+        }
+        return exit_error;
+    };
+    try report.write(out, request.format);
+    return if (report.passed()) exit_ok else exit_failed;
+}
+
 /// A timeout is inconclusive, and mutants that merely failed to compile prove
 /// nothing about the tests, so neither counts as success.
 fn witnessStatus(report: *const witness.Report) u8 {
@@ -1489,6 +1568,45 @@ test "witness arguments" {
     try testing.expectEqual(5, options.max_mutations);
     try testing.expectEqual(runner.DEFAULT_TIMEOUT_MS, options.timeout_ms);
     try testing.expectEqual(Format.json, options.format);
+}
+
+test "diff-opt arguments, and its exit status" {
+    const parsed = (try parse(&.{ "diff-opt", "--timeout-ms", "9", "--format", "json", "--", "zig", "test", "--help" })).diff_opt;
+    try testing.expectEqual(9, parsed.timeout_ms);
+    try testing.expectEqual(Format.json, parsed.format);
+    try testing.expectEqual(3, parsed.argv.len);
+    try testing.expectEqual(.help, try parse(&.{ "diff-opt", "--help" }));
+    for ([_][]const u8{ "ztest diff-opt", "{optimize}", "Debug, ReleaseSafe and ReleaseFast" }) |text| {
+        try testing.expect(std.mem.find(u8, usage, text) != null);
+    }
+    const Bad = struct { anyerror, []const [:0]const u8 };
+    for ([_]Bad{
+        .{ error.MissingOption, &.{"diff-opt"} },
+        .{ error.MissingOption, &.{ "diff-opt", "--" } },
+        .{ error.MissingValue, &.{ "diff-opt", "--format" } },
+        .{ error.InvalidValue, &.{ "diff-opt", "--timeout-ms", "0", "--", "x" } },
+        .{ error.UnknownOption, &.{ "diff-opt", "--runner", "t", "--", "x" } },
+        .{ error.UnknownOption, &.{ "diff-opt", "zig", "test" } },
+    }) |bad| try testing.expectError(bad[0], parse(bad[1]));
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const Case = struct { u8, []const u8, []const [:0]const u8 };
+    for ([_]Case{
+        .{ exit_ok, "no mode diverges\n", &.{ "sh", "-c", "echo $0", "{optimize}" } },
+        .{ exit_failed, "DIVERGED ReleaseFast", &.{ "sh", "-c", "test $0 != ReleaseFast", "{optimize}" } },
+        .{ exit_failed, "none passes", &.{ "sh", "-c", "exit 1", "{optimize}" } },
+        .{ exit_error, "write {optimize}", &.{ "sh", "-c", "true" } },
+        .{ exit_error, "leave it out", &.{ "zig", "test", "-Osafe" } },
+        .{ exit_error, "cannot run ./gone", &.{ "./gone", "{optimize}" } },
+    }) |case| {
+        var out: Io.Writer.Allocating = .init(arena_state.allocator());
+        errdefer std.debug.print("{s}\n", .{out.written()});
+        try testing.expectEqual(case[0], try compareModes(testing.allocator, arena_state.allocator(), testing.io, tmp.dir, null, &.{ .argv = case[2] }, &out.writer, &out.writer));
+        try testing.expect(std.mem.find(u8, out.written(), case[1]) != null);
+    }
 }
 
 test "invalid arguments are rejected" {

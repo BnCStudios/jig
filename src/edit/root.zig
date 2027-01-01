@@ -13,6 +13,7 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 
 pub const commit = @import("commit.zig");
 pub const diff = @import("diff.zig");
+pub const fixits = @import("fixits.zig");
 pub const paths = @import("paths.zig");
 pub const plan = @import("plan.zig");
 
@@ -75,7 +76,7 @@ pub const Prepared = struct {
             return;
         };
         problems[0] = .{ .kind = .write, .path = self.changes[failure.index].path, .message = switch (failure.cause) {
-            .changed_meanwhile => "the file changed while it was edited; read it again. Nothing was written",
+            .changed_meanwhile => if (failure.stuck.len == 0) "the file changed while it was edited; read it again. Nothing was written" else "the file changed while it was edited; read it again",
             .not_writable => "the file cannot be written",
             .not_renamed => "the file could not be replaced, and the edit was undone",
         } };
@@ -87,7 +88,7 @@ pub const Prepared = struct {
             const part = &self.parts[index];
             text.appendSliceAssumeCapacity(self.receipt.diff[part.start..part.end]);
             is_cut = is_cut or part.is_cut;
-            problem.* = .{ .kind = .rollback, .path = file.path, .message = "the old text could not be written back; the file holds the new one" };
+            problem.* = .{ .kind = .rollback, .path = file.path, .message = "the old text could not be written back; the file holds the new one or a later edit" };
         }
         self.receipt.ok = false;
         self.receipt.applied = failure.stuck.len > 0;
@@ -276,6 +277,7 @@ const Reader = struct {
 test {
     _ = commit;
     _ = diff;
+    _ = fixits;
     _ = paths;
     _ = plan;
 }

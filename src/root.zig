@@ -2,7 +2,7 @@
 //! static checks, placement rules, resident compile checks, contained builds, and
 //! hints next to compiler errors.
 
-pub const version = "0.1.0";
+pub const version = "0.3.0";
 
 /// Selects the tests that a change can affect.
 pub const affected_tests = @import("affected_tests.zig");
@@ -21,6 +21,12 @@ pub const fast_check = @import("fast_check.zig");
 pub const bench_fast_loop = @import("bench_fast_loop.zig");
 
 pub const static_check = @import("static_check.zig");
+
+/// Text problems with one safe repair, as edits of ranges of bytes.
+pub const fixit = @import("fixit.zig");
+
+/// Compile-time checks for the size and the padding of hot structs.
+pub const layout = @import("layout.zig");
 
 /// Where code goes: a contract from a config file, its scanner and its text.
 pub const placement = @import("placement/root.zig");
@@ -68,6 +74,8 @@ test {
     _ = fast_check;
     _ = bench_fast_loop;
     _ = static_check;
+    _ = fixit;
+    _ = layout;
     _ = placement;
     _ = sandbox;
     _ = wrap;

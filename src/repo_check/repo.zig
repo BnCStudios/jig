@@ -4,6 +4,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Environ = std.process.Environ;
+const fixits = @import("../edit/fixits.zig");
 const rules = @import("check.zig");
 
 /// Largest text file read. A larger one is an error, since a file that is not read
@@ -67,6 +68,8 @@ pub fn checkRepo(gpa: Allocator, io: Io, arena: Allocator, settings: *const Sett
     const files = try arena.alloc(rules.File, tracked.len);
     for (files, tracked) |*file, entry| file.* = entry.file;
     var options = settings.rules;
+    const binary_paths = try binaryPaths(gpa, io, arena, settings, top, tracked, log);
+    options.binary_paths = &binary_paths;
     if (options.origin_slug == null) {
         if (originSlug(gpa, io, arena, settings, top)) |slug| options.origin_slug = slug;
     }
@@ -122,6 +125,95 @@ pub fn checkRepo(gpa: Allocator, io: Io, arena: Allocator, settings: *const Sett
         };
     };
     return .{ .files = files.len, .findings = checker.findings.items };
+}
+
+pub const Fixes = struct {
+    places: usize,
+    files: usize,
+    /// What changes. Null when a term that may not be printed could be in it.
+    diff: ?[]const u8,
+    is_cut: bool,
+};
+
+/// Repairs what has a safe repair in the tracked files of the working tree, or only
+/// says what it would do. A file that is not there is left out. Writes to `log` why it could not.
+pub fn fix(gpa: Allocator, io: Io, arena: Allocator, settings: *const Settings, is_dry_run: bool, log: *Io.Writer) !Fixes {
+    const top_line = try git(gpa, io, arena, settings, settings.dir, &.{ "rev-parse", "--show-toplevel" }, log);
+    const top = std.mem.cutSuffix(u8, top_line, "\n") orelse top_line;
+    const tracked = try parseListing(arena, try git(gpa, io, arena, settings, top, &.{ "ls-files", "-s", "-z" }, log));
+    var root = try Io.Dir.cwd().openDir(io, top, .{});
+    defer root.close(io);
+    var file_paths: std.ArrayList([]const u8) = .empty;
+    const binary_paths = try binaryPaths(gpa, io, arena, settings, top, tracked, log);
+    for (tracked) |entry| {
+        if (entry.file.mode != .regular and entry.file.mode != .executable) continue;
+        if (!binary_paths.contains(entry.file.path)) try file_paths.append(arena, entry.file.path);
+    }
+
+    const is_blind = settings.rules.is_value_blind;
+    const plan = try fixits.plan(gpa, arena, io, root, file_paths.items, settings.rules.fixits());
+    for (plan.skipped) |skipped| try log.print("repo-check: not looked at for repairs: {s}: {s}\n", .{ if (is_blind) "a file" else skipped.path, skipped.reason });
+    var result: Fixes = .{ .places = plan.edits, .files = plan.changes.len, .diff = null, .is_cut = false };
+    if (is_dry_run) {
+        if (!is_blind) result.diff, result.is_cut = try plan.preview(arena, "");
+        return result;
+    }
+    const failure = try plan.commit(arena, io, root) orelse return result;
+    try log.print("repo-check: cannot repair {s}: {t}; {d} files stay repaired\n", .{ if (is_blind) "a file" else plan.changes[failure.index].path, failure.cause, failure.stuck.len });
+    return error.NotRepaired;
+}
+
+/// The tracked files that have the attribute `binary`, as `git` reads it from all its
+/// sources, with `.gitattributes` from the index when `settings.is_staged`.
+fn binaryPaths(gpa: Allocator, io: Io, arena: Allocator, settings: *const Settings, top: []const u8, tracked: []const Tracked, log: *Io.Writer) !std.StringHashMapUnmanaged(void) {
+    // INVARIANT: no pathspec such as `:(attr:binary)`, since variables change what those mean.
+    const command = [_][]const u8{ "git", "-C", top, "check-attr", "--stdin", "-z", "binary", "--cached" };
+    var child = try std.process.spawn(io, .{
+        .argv = command[0 .. command.len - @intFromBool(!settings.is_staged)],
+        .environ_map = settings.environ,
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .ignore,
+        .create_no_window = true,
+    });
+    defer child.kill(io);
+    // INVARIANT: it answers while it reads, so writing everything first could block both.
+    var feeding = try io.concurrent(writePaths, .{ io, child.stdin.?, tracked });
+    child.stdin = null;
+    defer feeding.cancel(io) catch {};
+    var buffer: [16 * 1024]u8 = undefined;
+    var stdout = child.stdout.?.readerStreaming(io, &buffer);
+    const listing = try stdout.interface.allocRemaining(gpa, .limited(MAX_LISTING_BYTES));
+    defer gpa.free(listing);
+    const term = try child.wait(io);
+    if (!term.success()) {
+        try log.writeAll("repo-check: git check-attr failed\n");
+        return error.GitFailed;
+    }
+    try feeding.await(io);
+
+    var found: std.StringHashMapUnmanaged(void) = .empty;
+    var fields = std.mem.splitScalar(u8, listing, 0);
+    for (tracked) |entry| {
+        const path = entry.file.path;
+        if (!std.mem.eql(u8, fields.next() orelse "", path)) return error.UnexpectedGitOutput;
+        if (!std.mem.eql(u8, fields.next() orelse "", "binary")) return error.UnexpectedGitOutput;
+        const value = fields.next() orelse return error.UnexpectedGitOutput;
+        if (std.mem.eql(u8, value, "set")) try found.put(arena, path, {});
+    }
+    return found;
+}
+
+/// Closes `file` at the end, which `git` waits for.
+fn writePaths(io: Io, file: Io.File, tracked: []const Tracked) !void {
+    defer file.close(io);
+    var buffer: [16 * 1024]u8 = undefined;
+    var writer = file.writerStreaming(io, &buffer);
+    for (tracked) |entry| {
+        try writer.interface.writeAll(entry.file.path);
+        try writer.interface.writeByte(0);
+    }
+    try writer.interface.flush();
 }
 
 /// Where the contents of tracked files come from, which is the same for every rule.

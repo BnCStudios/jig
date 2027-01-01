@@ -5,7 +5,8 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const static_check = @import("jig").static_check;
+const jig = @import("jig");
+const static_check = jig.static_check;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -22,14 +23,25 @@ const MAX_WORKERS: usize = 16;
 const OUTPUT_BUFFER_BYTES: usize = 16 * 1024;
 
 const usage =
-    \\usage: static-check [--format text|json] [--exempt PATH]... [--allow-env NAME]... [PATH]...
+    \\usage: static-check [--format text|json | --diagnostics-format text|json]
+    \\                    [--fix | --fix-dry-run] [--exempt PATH]... [--allow-env NAME]... [PATH]...
     \\
     \\Checks .zig files under each PATH (default: src/).
     \\
     \\  --format text|json  output format (default: text)
+    \\  --diagnostics-format=json  print one JSON object on each line for each finding: file,
+    \\                      line, col, rule, message, and fixit when it has a repair, which
+    \\                      replaces the bytes from start up to end of the file
+    \\  --fix               repair the files first, and then check them: en and em dashes
+    \\                      become -, CRLF becomes LF, and spaces and tabs at the end of a
+    \\                      line go, but not in lines of strings that start with \\
+    \\  --fix-dry-run       only show these repairs, as places and as a diff
     \\  --exempt PATH       treat a file or directory as entry-point code
     \\  --allow-env NAME    allow an environment variable that no-env-flag reports
     \\  --help              show this message
+    \\
+    \\With --diagnostics-format=json and --fix-dry-run, en dashes, CRLF and spaces at the
+    \\end of a line are listed too, as warnings that do not change the exit status.
     \\
 ;
 
@@ -37,6 +49,9 @@ const Format = enum { text, json };
 
 const Arguments = struct {
     format: Format = .text,
+    /// One object for each finding, and nothing else on stdout.
+    has_ndjson: bool = false,
+    fix: enum { none, dry_run, apply } = .none,
     help: bool = false,
     path_storage: [MAX_PATHS][]const u8 = undefined,
     path_count: usize = 0,
@@ -45,7 +60,7 @@ const Arguments = struct {
     env_storage: [MAX_PATHS][]const u8 = undefined,
     env_count: usize = 0,
 
-    const Error = error{ UnknownOption, MissingValue, UnknownFormat, TooManyPaths };
+    const Error = error{ UnknownOption, MissingValue, UnknownFormat, TooManyPaths, ConflictingOptions };
 
     fn parse(self: *Arguments, args: []const []const u8) Error!void {
         defer self.assertInvariants();
@@ -59,6 +74,11 @@ const Arguments = struct {
                 only_paths = true;
             } else if (std.mem.eql(u8, arg, "--help")) {
                 self.help = true;
+            } else if (std.mem.eql(u8, arg, "--fix") or std.mem.eql(u8, arg, "--fix-dry-run")) {
+                if (self.fix != .none) return error.ConflictingOptions;
+                self.fix = if (std.mem.eql(u8, arg, "--fix")) .apply else .dry_run;
+            } else if (try optionValue(args, &i, "--diagnostics-format")) |value| {
+                self.has_ndjson = (std.meta.stringToEnum(Format, value) orelse return error.UnknownFormat) == .json;
             } else if (try optionValue(args, &i, "--format")) |value| {
                 self.format = std.meta.stringToEnum(Format, value) orelse return error.UnknownFormat;
             } else if (try optionValue(args, &i, "--exempt")) |value| {
@@ -67,6 +87,7 @@ const Arguments = struct {
                 try push(&self.env_storage, &self.env_count, value);
             } else return error.UnknownOption;
         }
+        if (self.has_ndjson and self.format == .json) return error.ConflictingOptions;
     }
 
     fn assertInvariants(self: *const Arguments) void {
@@ -125,24 +146,103 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     }
 
-    var report = try static_check.Report.init(init.gpa);
-    defer report.deinit(init.gpa);
     const started = Io.Clock.awake.now(io);
+    var stderr = Io.File.stderr().writerStreaming(io, &.{});
+    const status = try run(init.gpa, arena, io, arguments, out, &stderr.interface);
+    const elapsed_ns = Io.Clock.awake.now(io).nanoseconds - started.nanoseconds;
+    try out.flush();
+    if (status != 2) std.debug.print("static-check: finished in {d} ms\n", .{@divTrunc(elapsed_ns, std.time.ns_per_ms)});
+    return status;
+}
+
+fn run(gpa: Allocator, arena: Allocator, io: Io, arguments: *const Arguments, out: *Io.Writer, log: *Io.Writer) !u8 {
+    var fixes: Fixes = .{};
+    // INVARIANT: every path is looked at before the first repair, so a bad one changes nothing.
+    if (arguments.fix != .none) for (arguments.paths()) |path| {
+        rejectLinks(io, .cwd(), normalizeRoot(path)) catch |err| {
+            try log.print("static-check: {s}: {t}\n", .{ path, err });
+            return 2;
+        };
+    };
+    if (arguments.fix != .none) for (arguments.paths()) |path| {
+        fixRoot(gpa, arena, io, path, arguments.fix == .dry_run, &fixes, log) catch |err| {
+            try log.print("static-check: {s}: {t}\n", .{ path, err });
+            return 2;
+        };
+    };
+    var report = try static_check.Report.init(gpa);
+    defer report.deinit(gpa);
     for (arguments.paths()) |path| {
-        checkRoot(init.gpa, io, path, arguments, &report) catch |err| {
-            std.debug.print("static-check: {s}: {s}\n", .{ path, @errorName(err) });
+        checkRoot(gpa, io, path, arguments, &report) catch |err| {
+            try log.print("static-check: {s}: {t}\n", .{ path, err });
             return 2;
         };
     }
-    const elapsed_ns = Io.Clock.awake.now(io).nanoseconds - started.nanoseconds;
-
-    switch (arguments.format) {
-        .text => try report.writeText(out),
+    if (arguments.has_ndjson) {
+        try report.writeNdjson(out);
+        if (report.dropped() > 0) try log.print("static-check: {d} further findings counted but not listed\n", .{report.dropped()});
+    } else switch (arguments.format) {
+        .text => {
+            try report.writeText(out);
+            try out.writeAll(fixes.diff.items);
+        },
         .json => try report.writeJson(out),
     }
-    try out.flush();
-    std.debug.print("static-check: finished in {d} ms\n", .{@divTrunc(elapsed_ns, std.time.ns_per_ms)});
+    if (arguments.fix != .none) try log.print("static-check: {s} {d} places in {d} files\n", .{ if (arguments.fix == .dry_run) "would fix" else "fixed", fixes.places, fixes.files });
     return if (report.hasErrors()) 1 else 0;
+}
+
+const Fixes = struct { places: usize = 0, files: usize = 0, diff: std.ArrayList(u8) = .empty };
+
+/// Repairs stay in the tree that a path names, so no component of it may be a link. The
+/// path is taken as it was given, since `..` after a link does not lead back.
+fn rejectLinks(io: Io, dir: Io.Dir, path: []const u8) !void {
+    var components = std.fs.path.componentIterator(path);
+    while (components.next()) |component| {
+        if ((try dir.statFile(io, component.path, .{ .follow_symlinks = false })).kind != .sym_link) continue;
+        if (!isSystemLink(io, dir, component.path)) return error.LinkInPath;
+    }
+}
+
+/// macOS itself has links at the root, such as `/tmp` to `private/tmp`.
+fn isSystemLink(io: Io, dir: Io.Dir, path: []const u8) bool {
+    if (!builtin.os.tag.isDarwin()) return false;
+    for ([_][]const u8{ "/tmp", "/var", "/etc" }) |name| {
+        if (!std.mem.eql(u8, path, name)) continue;
+        var buffer: [32]u8 = undefined;
+        const target = buffer[0 .. dir.readLink(io, path, &buffer) catch return false];
+        const inner = std.mem.cutPrefix(u8, std.mem.trimStart(u8, target, "/"), "private") orelse return false;
+        return std.mem.eql(u8, inner, name);
+    }
+    return false;
+}
+
+/// Repairs the text of a file, or of every `.zig` file below a directory, or adds to
+/// `fixes` what that would change.
+fn fixRoot(gpa: Allocator, arena: Allocator, io: Io, raw_root: []const u8, is_dry_run: bool, fixes: *Fixes, log: *Io.Writer) !void {
+    const root = normalizeRoot(raw_root);
+    const files = try collectFiles(io, arena, root);
+    if (files.len == 0) return error.NoZigFiles;
+    const is_file = files.len == 1 and files[0].len == root.len;
+    const base = if (is_file) std.fs.path.dirname(root) orelse "." else root;
+    var dir = try Io.Dir.cwd().openDir(io, base, .{ .follow_symlinks = is_file });
+    defer dir.close(io);
+    const relative = try arena.alloc([]const u8, files.len);
+    for (relative, files) |*to, file| to.* = if (is_file) std.fs.path.basename(file) else std.mem.trimStart(u8, file[root.len..], "/\\");
+
+    const plan = try jig.edit.fixits.plan(gpa, arena, io, dir, relative, .{});
+    for (plan.skipped) |skipped| try log.print("static-check: not looked at for repairs: {s}: {s}\n", .{ skipped.path, skipped.reason });
+    fixes.places += plan.edits;
+    fixes.files += plan.changes.len;
+    if (is_dry_run) {
+        const diff, const is_cut = try plan.preview(arena, files[0][0 .. files[0].len - relative[0].len]);
+        try fixes.diff.appendSlice(arena, diff);
+        if (is_cut) try log.writeAll("static-check: the diff goes on\n");
+        return;
+    }
+    const failure = try plan.commit(arena, io, dir) orelse return;
+    try log.print("static-check: cannot repair {s}: {t}; {d} files stay repaired\n", .{ plan.changes[failure.index].path, failure.cause, failure.stuck.len });
+    return error.NotRepaired;
 }
 
 /// Checks a file, or every `.zig` file below a directory, in path order.
@@ -163,6 +263,7 @@ pub fn checkRoot(
     const project = try findProjectRoot(io, arena, absolute);
 
     var options: static_check.Options = .{ .exempt_paths = arguments.exemptPaths(), .allowed_env = arguments.allowedEnv() };
+    options.text_fixits = arguments.has_ndjson or arguments.fix == .dry_run;
     var prefix_buffer: [static_check.MAX_SUBJECT_BYTES]u8 = undefined;
     if (project) |dir| {
         const manifest_path = try std.fs.path.join(arena, &.{ dir, "build.zig.zon" });
@@ -363,10 +464,105 @@ test "arguments reject bad input" {
         .{ &.{"--formats"}, error.UnknownOption },
         .{ &.{"--format"}, error.MissingValue },
         .{ &.{ "--format", "xml" }, error.UnknownFormat },
+        .{ &.{"--diagnostics-format=xml"}, error.UnknownFormat },
+        .{ &.{ "--diagnostics-format=json", "--format=json" }, error.ConflictingOptions },
+        .{ &.{ "--fix", "--fix-dry-run" }, error.ConflictingOptions },
     };
     for (cases) |case| {
         var arguments: Arguments = .{};
         try std.testing.expectError(case[1], arguments.parse(case[0]));
+    }
+}
+
+test "repairs are listed and shown first, and made only with --fix" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text = "// a \u{2014} b\r\nconst s =\n    \\\\ kept \n; \n";
+    try tmp.dir.createDirPath(io, "app/.git");
+    try tmp.dir.createDirPath(io, "app/deep");
+    for ([_][]const u8{ "app/a.zig", "app/deep/b.zig" }) |path| try tmp.dir.writeFile(io, .{ .sub_path = path, .data = text });
+    const root = try tmp.dir.realPathFileAlloc(io, "app", arena);
+    const file = try std.fs.path.join(arena, &.{ root, "a.zig" });
+
+    const Step = struct { args: []const []const u8, status: u8, lines: usize, log: []const u8, is_fixed: bool };
+    for ([_]Step{
+        .{ .args = &.{ "--diagnostics-format=json", root }, .status = 1, .lines = 6, .log = "", .is_fixed = false },
+        .{ .args = &.{ "--diagnostics-format=json", "--fix-dry-run", root }, .status = 1, .lines = 6, .log = "static-check: would fix 6 places in 2 files\n", .is_fixed = false },
+        .{ .args = &.{ "--diagnostics-format=json", "--fix", file }, .status = 0, .lines = 0, .log = "static-check: fixed 3 places in 1 files\n", .is_fixed = true },
+        .{ .args = &.{ "--diagnostics-format=json", "--fix", root }, .status = 0, .lines = 0, .log = "static-check: fixed 3 places in 1 files\n", .is_fixed = true },
+    }) |step| {
+        var arguments: Arguments = .{};
+        try arguments.parse(step.args);
+        var out: Io.Writer.Allocating = .init(arena);
+        var log: Io.Writer.Allocating = .init(arena);
+        errdefer std.debug.print("{s}{s}", .{ out.written(), log.written() });
+        try std.testing.expectEqual(step.status, try run(gpa, arena, io, &arguments, &out.writer, &log.writer));
+        try std.testing.expectEqualStrings(step.log, log.written());
+        try std.testing.expectEqual(step.lines, std.mem.countScalar(u8, out.written(), '\n'));
+        const wanted = if (step.is_fixed) "// a - b\nconst s =\n    \\\\ kept \n;\n" else text;
+        try std.testing.expectEqualStrings(wanted, try tmp.dir.readFileAlloc(io, "app/a.zig", arena, .limited(256)));
+    }
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/a.zig", .data = text });
+    var arguments: Arguments = .{};
+    try arguments.parse(&.{ "--fix-dry-run", root });
+    var out: Io.Writer.Allocating = .init(arena);
+    var log: Io.Writer.Allocating = .init(arena);
+    try std.testing.expectEqual(1, try run(gpa, arena, io, &arguments, &out.writer, &log.writer));
+    try std.testing.expect(std.mem.find(u8, out.written(), "a.zig\n") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "+// a - b\n") != null);
+}
+
+test "repairs do not follow links, and one linked path stops all of them" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text = "const a = 1; \n";
+    for ([_][]const u8{ "app/.git", "app/lib", "outside/deep" }) |path| try tmp.dir.createDirPath(io, path);
+    const files = [_][]const u8{ "app/lib/a.zig", "outside/b.zig", "outside/deep/c.zig" };
+    for (files) |path| try tmp.dir.writeFile(io, .{ .sub_path = path, .data = text });
+    tmp.dir.symLink(io, "../outside", "app/src", .{ .is_directory = true }) catch return error.SkipZigTest;
+    tmp.dir.symLink(io, "../../outside", "app/lib/linked.zig", .{ .is_directory = true }) catch return error.SkipZigTest;
+    tmp.dir.symLink(io, "../outside/b.zig", "app/b.zig", .{}) catch return error.SkipZigTest;
+    const app = try tmp.dir.realPathFileAlloc(io, "app", arena);
+    // INVARIANT: the paths have to lie outside the current directory, which has the temporary one in it.
+    var before = try Io.Dir.cwd().openDir(io, ".", .{});
+    defer before.close(io);
+    var elsewhere = try tmp.dir.openDir(io, "outside/deep", .{});
+    defer elsewhere.close(io);
+    try std.process.setCurrentDir(io, elsewhere);
+    defer std.process.setCurrentDir(io, before) catch @panic("cannot go back");
+
+    for ([_][]const u8{ "src", "src/", "src/.", "src/deep", "src/deep/", "src/deep/c.zig", "src/../lib", "b.zig" }) |name| for ([_][]const u8{ "--fix", "--fix-dry-run" }) |option| {
+        var arguments: Arguments = .{};
+        const linked = try std.mem.concat(arena, u8, &.{ app, "/", name });
+        try arguments.parse(&.{ option, try std.fs.path.join(arena, &.{ app, "lib" }), linked });
+        var out: Io.Writer.Allocating = .init(arena);
+        var log: Io.Writer.Allocating = .init(arena);
+        errdefer std.debug.print("{s}: {s}\n", .{ name, log.written() });
+        try std.testing.expectEqual(2, try run(gpa, arena, io, &arguments, &out.writer, &log.writer));
+        try std.testing.expect(std.mem.endsWith(u8, log.written(), ": LinkInPath\n"));
+        for (files) |path| try std.testing.expectEqualStrings(text, try tmp.dir.readFileAlloc(io, path, arena, .limited(64)));
+    };
+    for ([_][]const u8{ "app/src", "app/src/deep", "app/src/." }) |path| try std.testing.expectError(error.LinkInPath, rejectLinks(io, tmp.dir, path));
+    for ([_][]const u8{ "app/lib", "app/lib/../lib", "app/lib/a.zig" }) |path| try rejectLinks(io, tmp.dir, path);
+
+    var arguments: Arguments = .{};
+    try arguments.parse(&.{ "--fix", app });
+    var out: Io.Writer.Allocating = .init(arena);
+    var log: Io.Writer.Allocating = .init(arena);
+    _ = try run(gpa, arena, io, &arguments, &out.writer, &log.writer);
+    for (files, [_][]const u8{ "const a = 1;\n", text, text }) |path, wanted| {
+        try std.testing.expectEqualStrings(wanted, try tmp.dir.readFileAlloc(io, path, arena, .limited(64)));
     }
 }
 

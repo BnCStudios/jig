@@ -25,6 +25,9 @@ pub const MAX_PATH_ENTRIES: usize = 1024;
 pub const EXIT_DENIED: u8 = 126;
 pub const EXIT_NOT_FOUND: u8 = 127;
 
+/// Most names tried for the record of one start. Two equal ones never happen in practice.
+const MAX_RECORD_ATTEMPTS: usize = 16;
+
 const table_version: u32 = 1;
 const Table = struct { version: u32 = table_version, shims: []const config.Shim };
 
@@ -70,18 +73,47 @@ fn match(shims: []const config.Shim, program: []const u8) ?*const config.Shim {
 pub fn countHits(io: Io, layout: *const place.Layout, name: []const u8) !u64 {
     var hits = try Io.Dir.cwd().openDir(io, layout.hits, .{});
     defer hits.close(io);
-    const stat = hits.statFile(io, name, .{}) catch |err| switch (err) {
+    return countStarts(io, hits, name);
+}
+
+fn countStarts(io: Io, hits: Io.Dir, name: []const u8) !u64 {
+    var starts = hits.openDir(io, name, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => return 0,
         else => return err,
     };
-    return stat.size;
+    defer starts.close(io);
+    var count: u64 = 0;
+    var entries = starts.iterate();
+    while (try entries.next(io)) |_| count += 1;
+    return count;
 }
 
-/// One byte for each start. The lock keeps two at the same time apart.
-fn recordHit(io: Io, dir: Io.Dir, name: []const u8) !void {
-    const file = try dir.createFile(io, name, .{ .truncate = false, .lock = .exclusive });
-    defer file.close(io);
-    try file.writePositionalAll(io, ".", try file.length(io));
+/// Leaves one empty file for each start, in a directory of its shim. Nothing is read
+/// and written back, so starts at the same time cannot undo each other, whether the
+/// file system has locks that work or not.
+fn recordHit(io: Io, hits: Io.Dir, name: []const u8) !void {
+    hits.createDir(io, name, .default_dir) catch |err| switch (err) {
+        error.PathAlreadyExists => {},
+        else => return err,
+    };
+    var starts = try hits.openDir(io, name, .{});
+    defer starts.close(io);
+    for (0..MAX_RECORD_ATTEMPTS) |_| {
+        var token: [16]u8 = undefined;
+        io.random(&token);
+        if (try claim(io, starts, &std.fmt.bytesToHex(token, .lower))) return;
+    }
+    return error.NoFreeName;
+}
+
+/// Whether this call made the file. Of several for one name, exactly one does.
+fn claim(io: Io, starts: Io.Dir, record: []const u8) !bool {
+    const file = starts.createFile(io, record, .{ .exclusive = true }) catch |err| switch (err) {
+        error.PathAlreadyExists => return false,
+        else => return err,
+    };
+    file.close(io);
+    return true;
 }
 
 /// Acts as the shim that this program was started as, and returns its exit code.
@@ -216,19 +248,38 @@ test "a table is read back" {
 test "every start is counted, also at the same time" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const starts = 32;
+    const starts = 64;
+    const names = [_][]const u8{ "npm", "npm.x" };
     const count = struct {
-        fn count(dir: Io.Dir, failed: *std.atomic.Value(bool)) void {
-            recordHit(testing.io, dir, "npm") catch failed.store(true, .release);
+        fn count(dir: Io.Dir, name: []const u8, failed: *std.atomic.Value(bool)) void {
+            recordHit(testing.io, dir, name) catch failed.store(true, .release);
         }
     }.count;
+    for (names) |name| try testing.expectEqual(0, try countStarts(testing.io, tmp.dir, name));
     var failed: std.atomic.Value(bool) = .init(false);
     var group: Io.Group = .init;
     defer group.cancel(testing.io);
-    for (0..starts) |_| group.async(testing.io, count, .{ tmp.dir, &failed });
+    for (0..starts) |i| group.async(testing.io, count, .{ tmp.dir, names[@intFromBool(i % 4 == 0)], &failed });
     try group.await(testing.io);
     try testing.expect(!failed.load(.acquire));
-    try testing.expectEqual(starts, (try tmp.dir.statFile(testing.io, "npm", .{})).size);
+    try testing.expectEqual(starts / 4 * 3, try countStarts(testing.io, tmp.dir, "npm"));
+    try testing.expectEqual(starts / 4, try countStarts(testing.io, tmp.dir, "npm.x"));
+}
+
+test "one record is claimed once, however many ask for it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const claimOne = struct {
+        fn claimOne(dir: Io.Dir, claimed: *std.atomic.Value(u32)) void {
+            if (claim(testing.io, dir, "same") catch false) _ = claimed.fetchAdd(1, .monotonic);
+        }
+    }.claimOne;
+    var claimed: std.atomic.Value(u32) = .init(0);
+    var group: Io.Group = .init;
+    defer group.cancel(testing.io);
+    for (0..32) |_| group.async(testing.io, claimOne, .{ tmp.dir, &claimed });
+    try group.await(testing.io);
+    try testing.expectEqual(1, claimed.load(.monotonic));
 }
 
 test "the search passes over the shims" {

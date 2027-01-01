@@ -3,20 +3,19 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
+const fixit = @import("../fixit.zig");
 const kernel = @import("kernel.zig");
 const steps_ns = @import("steps.zig");
 
 pub const DEFAULT_MAX_README_BYTES: usize = 15360;
 pub const DEFAULT_MAX_AGENTS_BYTES: usize = 6144;
-/// How much of a file is searched for a zero byte, as `git` does it.
-pub const SNIFF_BYTES: usize = 8000;
+pub const SNIFF_BYTES = fixit.SNIFF_BYTES;
+pub const isBinary = fixit.isBinary;
 
 const attributes_line = "* text=auto eol=lf";
 const required_files = [_][]const u8{ "LICENSE", "SECURITY.md", ".gitattributes" } ++ required_hooks;
 const required_hooks = [_][]const u8{ ".githooks/pre-commit", ".githooks/pre-push" };
 const forbidden_dirs = [_][]const u8{ "docs/", ".ouroboros/" };
-/// Written for Windows, which may want CRLF in them.
-const crlf_extensions = [_][]const u8{ ".bat", ".cmd", ".ps1" };
 
 pub const Mode = enum { regular, executable, link, submodule };
 
@@ -37,6 +36,11 @@ pub const Options = struct {
     has_oss: bool = true,
     allow_docs: bool = false,
     allow_dashes: bool = false,
+    allow_trailing_whitespace: bool = false,
+    /// Report every place that has a repair, and not one for each line or file.
+    lists_fixits: bool = false,
+    /// Files with the attribute `binary`, whose dashes and line ends are only bytes.
+    binary_paths: ?*const std.StringHashMapUnmanaged(void) = null,
     skip_zig: bool = false,
     max_readme_bytes: usize = DEFAULT_MAX_README_BYTES,
     max_agents_bytes: usize = DEFAULT_MAX_AGENTS_BYTES,
@@ -50,6 +54,11 @@ pub const Options = struct {
     earned_comments: EarnedComments = .all,
     /// Added line ranges per repo-relative path, used when `earned_comments == .added`.
     added_lines: ?*const std.StringHashMapUnmanaged([]const LineRange) = null,
+
+    /// What may be repaired in any file.
+    pub fn fixits(self: *const Options) fixit.Options {
+        return .{ .has_dashes = !self.allow_dashes, .has_trailing_whitespace = !self.allow_trailing_whitespace };
+    }
 };
 
 pub const Rule = enum {
@@ -61,6 +70,7 @@ pub const Rule = enum {
     readme_link,
     agents_size,
     dash,
+    trailing_whitespace,
     workaround,
     unearned_comment,
     zig_version,
@@ -77,7 +87,10 @@ pub const Finding = struct {
     path: []const u8,
     /// Null when it is about the whole file.
     line: ?usize = null,
+    /// In bytes from 1, when it is known.
+    col: ?usize = null,
     message: []const u8,
+    fixit: ?fixit.Edit = null,
 
     pub fn write(self: *const Finding, out: *Writer) Writer.Error!void {
         try out.writeAll(self.path);
@@ -85,10 +98,6 @@ pub const Finding = struct {
         try out.print(": {s}\n", .{self.message});
     }
 };
-
-pub fn isBinary(bytes: []const u8) bool {
-    return std.mem.findScalar(u8, bytes[0..@min(bytes.len, SNIFF_BYTES)], 0) != null;
-}
 
 /// The terms of a denylist: one on each line, without empty lines and `#` comments.
 pub fn parseTerms(arena: Allocator, source: []const u8) Allocator.Error![]const []const u8 {
@@ -235,8 +244,7 @@ pub const Checker = struct {
         if (is_readme) try self.checkSize(.readme_size, path, bytes.len, self.options.max_readme_bytes);
         if (std.mem.eql(u8, path, "AGENTS.md")) try self.checkSize(.agents_size, path, bytes.len, self.options.max_agents_bytes);
         if (isBinary(bytes)) return;
-        try self.checkCrlf(path, bytes);
-        if (!self.options.allow_dashes) try self.checkDashes(path, bytes);
+        try self.checkFixable(path, bytes);
         try self.checkWorkarounds(path, bytes);
         try self.checkDenied(path, bytes);
         if (is_readme) {
@@ -423,18 +431,32 @@ pub const Checker = struct {
         if (size > max) try self.add(rule, path, null, "{d} bytes, but at most {d} are allowed", .{ size, max });
     }
 
-    fn checkCrlf(self: *Checker, path: []const u8, text: []const u8) Allocator.Error!void {
-        for (crlf_extensions) |extension| if (std.ascii.endsWithIgnoreCase(path, extension)) return;
-        const at = std.mem.find(u8, text, "\r\n") orelse return;
-        try self.add(.crlf, path, std.mem.countScalar(u8, text[0..at], '\n') + 1, "line ends with CRLF, and maybe others do", .{});
-    }
-
-    fn checkDashes(self: *Checker, path: []const u8, text: []const u8) Allocator.Error!void {
-        var lines: Lines = .init(text);
-        while (lines.next()) |line| {
-            const at = std.mem.find(u8, line, "\xE2\x80\x93") orelse std.mem.find(u8, line, "\xE2\x80\x94") orelse continue;
-            const name = if (line[at + 2] == 0x93) "en dash (U+2013)" else "em dash (U+2014)";
-            try self.add(.dash, path, lines.number, "{s}; write - instead", .{name});
+    /// Problems with one safe repair. A person wants to hear of a line once, and of line
+    /// ends once in a file, but a tool wants every place.
+    fn checkFixable(self: *Checker, path: []const u8, text: []const u8) Allocator.Error!void {
+        if (self.options.binary_paths) |binary| if (binary.contains(path)) return;
+        const can_repair = fixit.isRepairable(text);
+        const lists_all = self.options.lists_fixits;
+        var last_lines: std.EnumArray(Rule, usize) = .initFill(0);
+        var scanner: fixit.Scanner = .init(text, self.options.fixits().forPath(path));
+        while (scanner.next()) |found| {
+            const rule: Rule = switch (found.kind) {
+                .en_dash, .em_dash => .dash,
+                .crlf => .crlf,
+                .trailing_whitespace => .trailing_whitespace,
+            };
+            const last_line = last_lines.getPtr(rule);
+            if (!lists_all and last_line.* > 0 and (rule == .crlf or last_line.* == found.line)) continue;
+            last_line.* = found.line;
+            try self.add(rule, path, found.line, "{s}", .{switch (found.kind) {
+                .en_dash => "en dash (U+2013); write - instead",
+                .em_dash => "em dash (U+2014); write - instead",
+                .crlf => if (lists_all) "line ends with CRLF; write LF" else "line ends with CRLF, and maybe others do",
+                .trailing_whitespace => "spaces or tabs at the end of the line",
+            }});
+            const finding = &self.findings.items[self.findings.items.len - 1];
+            finding.col = found.col;
+            if (can_repair) finding.fixit = found.edit;
         }
     }
 
@@ -1061,6 +1083,21 @@ test "line ends and dashes" {
     try fixture.expect(.crlf, &.{}, "a.png", "\x00\r\n\xE2\x80\x94", .{});
     try fixture.expect(.dash, &.{ 1, 3 }, "a.txt", "a \xE2\x80\x93 b\n-\n\xE2\x80\x94", .{});
     try fixture.expect(.dash, &.{}, "a.txt", "\xE2\x80\x94", .{ .allow_dashes = true });
+}
+
+test "spaces at the end of a line, and every place with a repair" {
+    var fixture: Fixture = .init();
+    defer fixture.arena.deinit();
+    try fixture.expect(.trailing_whitespace, &.{ 1, 3 }, "a.txt", "a \nb\n\t\n", .{});
+    try fixture.expect(.trailing_whitespace, &.{}, "a.md", "a  \n", .{});
+    try fixture.expect(.trailing_whitespace, &.{}, "a.txt", "a \n", .{ .allow_trailing_whitespace = true });
+    const text = "\u{2014}\u{2014}\n\u{2014}";
+    try fixture.expect(.dash, &.{ 1, 2 }, "a.txt", text, .{});
+    try fixture.expect(.dash, &.{ 1, 1, 2 }, "a.txt", text, .{ .lists_fixits = true });
+    try fixture.expect(.crlf, &.{ 1, 2 }, "a.txt", "a\r\nb\r\n", .{ .lists_fixits = true });
+    const findings = try fixture.check(&.{}, "a.txt", text, .{ .lists_fixits = true });
+    try testing.expectEqual(4, findings[1].col);
+    try testing.expectEqualDeep(fixit.Edit{ .start = 3, .end = 6, .replacement = "-" }, findings[1].fixit.?);
 }
 
 test "sizes and attributes" {

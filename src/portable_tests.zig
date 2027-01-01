@@ -1,7 +1,10 @@
-//! Root of the tests of `lane`, `edit`, `codemode`, `govern` and the verdict key.
+//! Root of the tests of `fixit`, `layout`, `lane`, `edit`, `codemode`, `govern` and
+//! the verdict key.
 //! Unlike the tests of the whole library, they also run where there is no POSIX.
 
 test {
+    _ = @import("fixit.zig");
+    _ = @import("layout.zig");
     _ = @import("lane/root.zig");
     _ = @import("edit/root.zig");
     _ = @import("codemode/root.zig");

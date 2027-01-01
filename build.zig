@@ -72,6 +72,8 @@ pub const RepoCheckOptions = struct {
     allow_docs: bool = false,
     /// Allow en and em dashes.
     allow_dashes: bool = false,
+    /// Allow spaces and tabs at the end of a line.
+    allow_trailing_whitespace: bool = false,
     /// Null takes the default of the program.
     max_readme_bytes: ?usize = null,
     max_agents_bytes: ?usize = null,
@@ -104,6 +106,7 @@ fn addRepoCheckStep(b: *std.Build, cli: *std.Build.Step.Compile, options: RepoCh
     if (!options.oss) run.addArg("--no-oss");
     if (options.allow_docs) run.addArg("--allow-docs");
     if (options.allow_dashes) run.addArg("--allow-dashes");
+    if (options.allow_trailing_whitespace) run.addArg("--allow-trailing-whitespace");
     if (options.max_readme_bytes) |max| run.addArgs(&.{ "--max-readme-bytes", b.fmt("{d}", .{max}) });
     if (options.max_agents_bytes) |max| run.addArgs(&.{ "--max-agents-bytes", b.fmt("{d}", .{max}) });
     if (options.skip_zig) run.addArg("--skip-zig");
@@ -216,6 +219,7 @@ pub fn build(b: *std.Build) void {
         "--exempt", "src/test_loop/cli.zig",
         "--exempt", "src/test_loop/compiled_mutants.zig",
         "--exempt", "src/test_loop/compiler.zig",
+        "--exempt", "src/test_loop/diff_opt.zig",
         "--exempt", "src/test_loop/runner.zig",
         "--exempt", "src/test_loop/witness.zig",
         "--exempt", "src/zloop/cli.zig",
@@ -438,7 +442,7 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(gate);
 
     const gate_fixtures = "src/gate/fixtures/";
-    const leak_control = gate_steps.addLeakControl(b, gate, .{ .boundaries = &.{.{
+    const leak_control = gate_steps.addLeakControl(b, gate, .{ .boundaries = &.{ .{
         .name = "pure",
         .control = b.path(gate_fixtures ++ "control.zig"),
         .cases = &.{
@@ -449,7 +453,16 @@ pub fn build(b: *std.Build) void {
             .{ .name = "environment", .path = b.path(gate_fixtures ++ "environment.zig"), .expect = "no field or member function named 'view'" },
             .{ .name = "withheld-import", .path = b.path(gate_fixtures ++ "withheld_import.zig"), .expect = "no module named 'host' available within module" },
         },
-    }} });
+    }, .{
+        .name = "layout",
+        .imports = &.{.{ .name = "layout", .path = b.path("src/layout.zig") }},
+        .control = b.path(gate_fixtures ++ "layout_control.zig"),
+        .cases = &.{
+            .{ .name = "cache-line", .path = b.path(gate_fixtures ++ "layout_cache_line.zig"), .expect = "is 65 bytes, which is 1 more than a cache line of 64 bytes" },
+            .{ .name = "fits", .path = b.path(gate_fixtures ++ "layout_fits.zig"), .expect = "is 9 bytes, which is 1 more than the 8 that it may take" },
+            .{ .name = "tight", .path = b.path(gate_fixtures ++ "layout_tight.zig"), .expect = "wastes 4 of its 12 bytes on padding" },
+        },
+    } } });
 
     // These run the built `gate` around the compiler of this build.
     const gate_paths = b.addOptions();
@@ -649,7 +662,26 @@ pub fn build(b: *std.Build) void {
     });
     const run_cli_tests = b.addRunArtifact(cli_tests);
 
+    const diff_opt_test_step = b.step("test-diff-opt", "Run the built `ztest diff-opt` on tests that agree and that diverge");
+    const test_loop = "src/test_loop/";
+    if (has_posix) for ([_]struct { []const []const u8, u8, []const u8 }{
+        .{ &.{ "test", test_loop ++ "agree_fixture.zig" }, 0, "no mode diverges" },
+        .{ &.{ "test", test_loop ++ "diverge_fixture.zig" }, 1, "DIVERGED ReleaseFast: stderr line" },
+        .{ &.{ "build", "--build-file", test_loop ++ "diff_opt_project/build.zig", "test" }, 0, "no mode diverges" },
+    }) |case| {
+        const run = b.addRunArtifact(ztest);
+        run.setCwd(b.path("."));
+        run.has_side_effects = true;
+        run.addArgs(&.{ "diff-opt", "--" });
+        run.addFileArg(.zig_exe);
+        run.addArgs(case[0]);
+        run.expectExitCode(case[1]);
+        run.expectStdOutMatch(case[2]);
+        diff_opt_test_step.dependOn(&run.step);
+    };
+
     const test_step = b.step("test", "Run jig unit tests");
+    test_step.dependOn(diff_opt_test_step);
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_static_check_cli_tests.step);
     test_step.dependOn(&run_placement_cli_tests.step);

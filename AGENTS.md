@@ -12,7 +12,7 @@ Agent entry point. Keep changes minimal, LF-only, and free of em/en dashes.
 - Full check (Linux/POSIX): `zig build audit`
 - Portable suite (Linux, macOS, Windows): `zig build test-portable`
 - Format check: `zig fmt --check build.zig build.zig.zon src tools examples`
-- Targeted tool tests: `zig build test-env`, `zig build test-repo-check`, `zig build test-lane`, `zig build test-govern` (`test-root` is POSIX-only)
+- Targeted tool tests: `zig build test-env`, `zig build test-repo-check`, `zig build test-lane`, `zig build test-govern`, `zig build test-diff-opt` (`test-root` and `test-diff-opt` are POSIX-only)
 - Module map and boundary audit: `zig build audit-map`, `zig build audit-boundaries`
 
 ## Boundaries
