@@ -514,7 +514,7 @@ test "repairs are listed and shown first, and made only with --fix" {
     var out: Io.Writer.Allocating = .init(arena);
     var log: Io.Writer.Allocating = .init(arena);
     try std.testing.expectEqual(1, try run(gpa, arena, io, &arguments, &out.writer, &log.writer));
-    try std.testing.expect(std.mem.find(u8, out.written(), "/app/a.zig\n") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "/app/a.zig\n") != null or std.mem.find(u8, out.written(), "\\app\\a.zig\n") != null);
     try std.testing.expect(std.mem.find(u8, out.written(), "+// a - b\n") != null);
 }
 
