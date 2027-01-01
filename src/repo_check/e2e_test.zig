@@ -86,7 +86,11 @@ const Fixture = struct {
 
     fn track(self: *Fixture) !void {
         if (self.pending.items.len == 0) return;
-        try self.runGit(try std.mem.concat(self.arena.allocator(), []const u8, &.{ &.{ "add", "--" }, self.pending.items }));
+        var at: usize = 0;
+        while (at < self.pending.items.len) : (at += 50) {
+            const end = @min(at + 50, self.pending.items.len);
+            try self.runGit(try std.mem.concat(self.arena.allocator(), []const u8, &.{ &.{ "add", "--" }, self.pending.items[at..end] }));
+        }
         self.pending.clearRetainingCapacity();
     }
 
@@ -453,8 +457,8 @@ test "the attributes of more files than a pipe holds are read" {
     const f: *Fixture = try .init();
     defer f.deinit();
     const arena = f.arena.allocator();
-    const name: [200]u8 = @splat('n');
-    for (0..1000) |i| try f.write(try arena.print("d/{s}{d}", .{ &name, i }), "");
+    const name: [100]u8 = @splat('n');
+    for (0..2000) |i| try f.write(try arena.print("d/{s}{d}", .{ &name, i }), "");
     try testing.expectEqual(0, (try f.check(&.{})).code);
 }
 

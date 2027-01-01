@@ -48,7 +48,6 @@ pub fn commit(arena: Allocator, io: Io, root: Io.Dir, changes: []const Change) A
         own.stat = stat;
         own.file = prepare(io, root, change.path, change.after, stat.permissions) catch return .{ .index = index, .cause = .not_writable };
         ready += 1;
-        own.written = own.file.file.stat(io) catch return .{ .index = index, .cause = .not_writable };
     }
     // As late as possible, so that nobody's work in the meantime is lost.
     for (changes, pending, 0..) |*change, *own, index| {
@@ -57,7 +56,11 @@ pub fn commit(arena: Allocator, io: Io, root: Io.Dir, changes: []const Change) A
     for (changes, pending, 0..) |*change, *own, index| {
         const cause: Failure.Cause = if (!holds(io, root, change.path, change.before, &own.stat))
             .changed_meanwhile
-        else if (own.file.replace(io)) |_| continue else |_| .not_renamed;
+        else if (own.file.replace(io)) |_| {
+            // Stat after replace: Windows opens Atomic temp files write-only, so handle.stat returns AccessDenied.
+            own.written = paths.statPlain(io, root, change.path) catch own.stat;
+            continue;
+        } else |_| .not_renamed;
         var count: usize = 0;
         for (changes[0..index], pending[0..index], 0..) |*earlier, *done, at| {
             restore(io, root, earlier, done) catch {
